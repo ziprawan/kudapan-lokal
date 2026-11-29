@@ -55,6 +55,7 @@ type TelegramConfig struct {
 	SecretToken string
 	Sender      ChatSender
 	OnUpdate    TelegramUpdateFunc
+	PingMessage func() string
 	Logger      *log.Logger
 }
 
@@ -63,6 +64,7 @@ type TelegramHandler struct {
 	secretToken string
 	sender      ChatSender
 	onUpdate    TelegramUpdateFunc
+	pingMessage func() string
 	logger      *log.Logger
 }
 
@@ -77,6 +79,7 @@ func NewTelegramHandler(cfg TelegramConfig) *TelegramHandler {
 		secretToken: strings.TrimSpace(cfg.SecretToken),
 		sender:      cfg.Sender,
 		onUpdate:    cfg.OnUpdate,
+		pingMessage: cfg.PingMessage,
 		logger:      logger,
 	}
 }
@@ -142,8 +145,14 @@ func (h *TelegramHandler) handleDefault(ctx context.Context, update TelegramUpda
 
 	cmd := parseTelegramCommand(update.Message.Text)
 	if cmd == "/ping" && h.sender != nil {
+		reply := "Pong!"
+		if h.pingMessage != nil {
+			if custom := strings.TrimSpace(h.pingMessage()); custom != "" {
+				reply = custom
+			}
+		}
 		chatID := strconv.FormatInt(update.Message.Chat.ID, 10)
-		return h.sender.SendMessageToChat(ctx, chatID, "Pong!")
+		return h.sender.SendMessageToChat(ctx, chatID, reply)
 	}
 	return nil
 }

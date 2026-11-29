@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"html"
 	"io"
 	"log"
 	"net/http"
@@ -92,25 +93,102 @@ func parseScheduleOffsetSeconds(raw string) (time.Duration, error) {
 	return time.Duration(secs) * time.Second, nil
 }
 
+func newStatusProvider(
+	startedAt time.Time,
+	store *savedata.Store,
+	statePath string,
+	interval time.Duration,
+	scheduleOffset time.Duration,
+) discordbot.StatusProvider {
+	return func() discordbot.BotStatus {
+		var resVer, appVer string
+		if strings.TrimSpace(statePath) != "" {
+			if st, err := watcher.LoadState(statePath); err == nil {
+				resVer = strings.TrimSpace(st.LastResVer)
+			}
+		}
+		if store != nil {
+			meta := store.Data()
+			if resVer == "" {
+				resVer = strings.TrimSpace(meta.ResVer)
+			}
+			appVer = strings.TrimSpace(meta.AppVer)
+		}
+		return discordbot.BotStatus{
+			StartedAt:       startedAt,
+			ResourceVersion: resVer,
+			AppVersion:      appVer,
+			CheckInterval:   interval,
+			ScheduleOffset:  scheduleOffset,
+		}
+	}
+}
+
+func formatTelegramPingMessage(status discordbot.BotStatus, now time.Time) string {
+	var sb strings.Builder
+	sb.WriteString("<b>Pong!</b>")
+
+	if !status.StartedAt.IsZero() {
+		uptime := now.Sub(status.StartedAt)
+		if uptime < 0 {
+			uptime = 0
+		}
+		fmt.Fprintf(&sb, "\nUptime: <code>%s</code>", discordbot.FormatUptime(uptime))
+	}
+
+	resVer := strings.TrimSpace(status.ResourceVersion)
+	if resVer == "" {
+		resVer = "unknown"
+	}
+	fmt.Fprintf(&sb, "\nResource Version: <code>%s</code>", html.EscapeString(resVer))
+
+	if appVer := strings.TrimSpace(status.AppVersion); appVer != "" {
+		fmt.Fprintf(&sb, "\nApp Version: <code>%s</code>", html.EscapeString(appVer))
+	}
+
+	if status.CheckInterval > 0 {
+		nextAt := watcher.NextAlignedTimeWithOffset(now, status.CheckInterval, status.ScheduleOffset)
+		wait := nextAt.Sub(now)
+		fmt.Fprintf(&sb, "\nNext Check: %s (in %s)",
+			nextAt.UTC().Format("2006-01-02 15:04:05 UTC"),
+			discordbot.FormatUptime(wait),
+		)
+	}
+
+	return sb.String()
+}
+
 func buildWebhookServer(
 	cfg webhookConfig,
 	sender webhook.ChatSender,
 	dcStore *discordbot.Store,
 	dcVerifier discordbot.PermissionVerifier,
 	masterDBPath string,
+	statusProvider discordbot.StatusProvider,
+	nowFn func() time.Time,
 	logger *log.Logger,
 ) (*webhook.Server, error) {
 	listenAddr := strings.TrimSpace(cfg.ListenAddr)
 	if listenAddr == "" {
 		return nil, nil
 	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	if logger == nil {
 		logger = log.Default()
 	}
 
+	var tgPingMsg func() string
+	if statusProvider != nil {
+		tgPingMsg = func() string {
+			return formatTelegramPingMessage(statusProvider(), nowFn())
+		}
+	}
 	tgHandler := webhook.NewTelegramHandler(webhook.TelegramConfig{
 		SecretToken: cfg.TelegramWebhookSecret,
 		Sender:      sender,
+		PingMessage: tgPingMsg,
 		Logger:      logger,
 	})
 
@@ -123,8 +201,11 @@ func buildWebhookServer(
 		if err != nil {
 			return nil, err
 		}
+		if statusProvider != nil {
+			discordbot.RegisterPingCommand(h, statusProvider, nowFn)
+		}
 		if dcStore != nil {
-			discordbot.RegisterCommands(h, dcStore, dcVerifier, masterDBPath, time.Now)
+			discordbot.RegisterCommands(h, dcStore, dcVerifier, masterDBPath, nowFn)
 		}
 		dcHandler = h
 	} else {
@@ -167,6 +248,8 @@ func main() {
 		verbose               = flag.Bool("verbose", false, "Enable verbose logs (manifest resolution steps, URLs, per-table diffs)")
 	)
 	flag.Parse()
+
+	startedAt := time.Now()
 
 	logger, closeLog, err := setupLogger(*logFilePath, os.Stderr)
 	if err != nil {
@@ -347,7 +430,8 @@ func main() {
 		}
 	}
 
-	webhookSrv, err := buildWebhookServer(whCfg, chatSender, dcStore, dcVerifier, *dbPath, logger)
+	statusProvider := newStatusProvider(startedAt, store, *statePath, *interval, resolvedScheduleOffset)
+	webhookSrv, err := buildWebhookServer(whCfg, chatSender, dcStore, dcVerifier, *dbPath, statusProvider, time.Now, logger)
 	if err != nil {
 		logger.Fatalf("init webhook server: %v", err)
 	}

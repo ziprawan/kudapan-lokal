@@ -231,7 +231,7 @@ func (c *Client) SyncCommands(ctx context.Context) error {
 	cmds := []applicationCommand{
 		{
 			Name:        "ping",
-			Description: "Check if the bot is responsive",
+			Description: "Check bot status, uptime, and current resource version",
 		},
 		{
 			Name:                     "notify-event",

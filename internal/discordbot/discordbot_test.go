@@ -806,3 +806,97 @@ func createChampionsScheduleTestDB(t *testing.T, path string, refNow time.Time) 
 func itoa(n int64) string {
 	return strconv.FormatInt(n, 10)
 }
+
+func TestFormatUptimeAndPingCommand(t *testing.T) {
+	uptimeCases := []struct {
+		d    time.Duration
+		want string
+	}{
+		{d: -5 * time.Second, want: "0s"},
+		{d: 0, want: "0s"},
+		{d: 45 * time.Second, want: "45s"},
+		{d: 3*time.Minute + 12*time.Second, want: "3m 12s"},
+		{d: 2*time.Hour + 5*time.Second, want: "2h 0m 5s"},
+		{d: (3*24+4)*time.Hour + 15*time.Minute + 20*time.Second, want: "3d 4h 15m 20s"},
+	}
+	for _, tc := range uptimeCases {
+		if got := FormatUptime(tc.d); got != tc.want {
+			t.Errorf("FormatUptime(%s) = %q, want %q", tc.d, got, tc.want)
+		}
+	}
+
+	started := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 11, 29, 12, 34, 56, 0, time.UTC)
+	full := FormatPingMessage(BotStatus{
+		StartedAt:       started,
+		ResourceVersion: "10008999",
+		AppVersion:      "1.35.3",
+		CheckInterval:   time.Hour,
+		ScheduleOffset:  60 * time.Second,
+	}, now)
+	nextCheck := time.Date(2026, 11, 29, 13, 1, 0, 0, time.UTC).Unix()
+	for _, want := range []string{
+		"**Pong!**",
+		"Uptime: `2h 34m 56s` (started <t:" + itoa(started.Unix()) + ":f>)",
+		"Resource Version: `10008999`",
+		"App Version: `1.35.3`",
+		"Next Check: <t:" + itoa(nextCheck) + ":R> (<t:" + itoa(nextCheck) + ":f>)",
+	} {
+		if !strings.Contains(full, want) {
+			t.Errorf("FormatPingMessage(full) missing %q;\ngot:\n%s", want, full)
+		}
+	}
+
+	minimal := FormatPingMessage(BotStatus{}, now)
+	if !strings.Contains(minimal, "**Pong!**") || !strings.Contains(minimal, "Resource Version: `unknown`") {
+		t.Fatalf("unexpected minimal FormatPingMessage: %q", minimal)
+	}
+	if strings.Contains(minimal, "Uptime:") || strings.Contains(minimal, "App Version:") || strings.Contains(minimal, "Next Check:") {
+		t.Fatalf("minimal FormatPingMessage should omit optional lines:\n%s", minimal)
+	}
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey() error = %v", err)
+	}
+	h, err := webhook.NewDiscordHandler(webhook.DiscordConfig{
+		PublicKey: pub,
+		Logger:    log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("NewDiscordHandler() error = %v", err)
+	}
+	RegisterPingCommand(h, func() BotStatus {
+		return BotStatus{
+			StartedAt:       started,
+			ResourceVersion: "10009000",
+			AppVersion:      "1.35.3",
+			CheckInterval:   time.Hour,
+			ScheduleOffset:  90 * time.Second,
+		}
+	}, func() time.Time { return now })
+
+	body := []byte(`{"id":"ping-1","type":2,"data":{"id":"cmd1","name":"ping","type":1}}`)
+	ts := "1700000000"
+	sig := hex.EncodeToString(ed25519.Sign(priv, append([]byte(ts), body...)))
+	req := httptest.NewRequest(http.MethodPost, "/api/webhook/discord", bytes.NewReader(body))
+	req.Header.Set("X-Signature-Ed25519", sig)
+	req.Header.Set("X-Signature-Timestamp", ts)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/webhook/discord /ping status = %d, want 200", rec.Code)
+	}
+	var resp webhook.DiscordInteractionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal /ping response: %v", err)
+	}
+	if resp.Data == nil || resp.Data.Flags != 0 {
+		t.Fatalf("expected non-ephemeral /ping response, got %+v", resp.Data)
+	}
+	for _, want := range []string{"**Pong!**", "2h 34m 56s", "10009000", "1.35.3"} {
+		if !strings.Contains(resp.Data.Content, want) {
+			t.Errorf("/ping reply missing %q;\ngot:\n%s", want, resp.Data.Content)
+		}
+	}
+}

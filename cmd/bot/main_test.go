@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
@@ -17,9 +18,25 @@ import (
 	"time"
 
 	"kudapan_lokal/internal/discordbot"
+	"kudapan_lokal/internal/savedata"
 	"kudapan_lokal/internal/watcher"
 	"kudapan_lokal/internal/webhook"
 )
+
+type recordingChatSender struct {
+	messages []struct {
+		chatID string
+		text   string
+	}
+}
+
+func (s *recordingChatSender) SendMessageToChat(_ context.Context, chatID, text string) error {
+	s.messages = append(s.messages, struct {
+		chatID string
+		text   string
+	}{chatID: chatID, text: text})
+	return nil
+}
 
 func TestLoadDotEnv(t *testing.T) {
 	dir := t.TempDir()
@@ -163,7 +180,7 @@ func TestWebhookEnvAndServerWiring(t *testing.T) {
 	}
 
 	// Empty ListenAddr disables server creation cleanly.
-	disabledSrv, err := buildWebhookServer(webhookConfig{}, stdoutNotifier{}, nil, nil, "", log.New(io.Discard, "", 0))
+	disabledSrv, err := buildWebhookServer(webhookConfig{}, stdoutNotifier{}, nil, nil, "", nil, nil, log.New(io.Discard, "", 0))
 	if err != nil || disabledSrv != nil {
 		t.Fatalf("expected (nil, nil) for disabled webhook server, got (%v, %v)", disabledSrv, err)
 	}
@@ -172,7 +189,7 @@ func TestWebhookEnvAndServerWiring(t *testing.T) {
 	if _, err := buildWebhookServer(webhookConfig{
 		ListenAddr:       "127.0.0.1:0",
 		DiscordPublicKey: "invalid-hex",
-	}, stdoutNotifier{}, nil, nil, "", log.New(io.Discard, "", 0)); err == nil {
+	}, stdoutNotifier{}, nil, nil, "", nil, nil, log.New(io.Discard, "", 0)); err == nil {
 		t.Fatal("expected error for invalid DISCORD_PUBLIC_KEY")
 	}
 
@@ -180,7 +197,7 @@ func TestWebhookEnvAndServerWiring(t *testing.T) {
 	noDiscordSrv, err := buildWebhookServer(webhookConfig{
 		ListenAddr:            "127.0.0.1:0",
 		TelegramWebhookSecret: cfg.TelegramWebhookSecret,
-	}, stdoutNotifier{}, nil, nil, "", log.New(io.Discard, "", 0))
+	}, stdoutNotifier{}, nil, nil, "", nil, nil, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatalf("buildWebhookServer(no discord) error = %v", err)
 	}
@@ -197,16 +214,37 @@ func TestWebhookEnvAndServerWiring(t *testing.T) {
 	}
 	defer dcStore.Close()
 
-	fullSrv, err := buildWebhookServer(cfg, stdoutNotifier{}, dcStore, nil, "", log.New(io.Discard, "", 0))
+	startedAt := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 11, 29, 11, 5, 30, 0, time.UTC)
+	statusProvider := func() discordbot.BotStatus {
+		return discordbot.BotStatus{
+			StartedAt:       startedAt,
+			ResourceVersion: "10008950",
+			AppVersion:      "1.35.3",
+			CheckInterval:   time.Hour,
+			ScheduleOffset:  60 * time.Second,
+		}
+	}
+	tgRecorder := &recordingChatSender{}
+
+	fullSrv, err := buildWebhookServer(cfg, tgRecorder, dcStore, nil, "", statusProvider, func() time.Time { return now }, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatalf("buildWebhookServer(full) error = %v", err)
 	}
-	tgReq := httptest.NewRequest(http.MethodPost, "/api/webhook/telegram", strings.NewReader(`{"update_id":1}`))
+	tgReq := httptest.NewRequest(http.MethodPost, "/api/webhook/telegram", strings.NewReader(`{"update_id":1,"message":{"message_id":1,"chat":{"id":999,"type":"private"},"date":1700000000,"text":"/ping"}}`))
 	tgReq.Header.Set("X-Telegram-Bot-Api-Secret-Token", "flag-secret")
 	tgRec := httptest.NewRecorder()
 	fullSrv.Handler().ServeHTTP(tgRec, tgReq)
 	if tgRec.Code != http.StatusOK {
 		t.Fatalf("POST /api/webhook/telegram status = %d, want 200", tgRec.Code)
+	}
+	if len(tgRecorder.messages) != 1 || tgRecorder.messages[0].chatID != "999" {
+		t.Fatalf("expected 1 telegram /ping reply, got %+v", tgRecorder.messages)
+	}
+	for _, want := range []string{"<b>Pong!</b>", "1h 5m 30s", "10008950", "1.35.3", "2026-11-29 12:01:00 UTC"} {
+		if !strings.Contains(tgRecorder.messages[0].text, want) {
+			t.Errorf("telegram /ping reply missing %q;\ngot:\n%s", want, tgRecorder.messages[0].text)
+		}
 	}
 
 	body := []byte(`{"type":1}`)
@@ -219,6 +257,26 @@ func TestWebhookEnvAndServerWiring(t *testing.T) {
 	fullSrv.Handler().ServeHTTP(dcRec, dcReq)
 	if dcRec.Code != http.StatusOK || !strings.Contains(dcRec.Body.String(), `"type":1`) {
 		t.Fatalf("POST /api/webhook/discord status=%d body=%s", dcRec.Code, dcRec.Body.String())
+	}
+
+	pingBody := []byte(`{"id":"ix-ping","type":2,"data":{"id":"cmd-ping","name":"ping","type":1}}`)
+	pingSig := hex.EncodeToString(ed25519.Sign(priv, append([]byte(ts), pingBody...)))
+	pingReq := httptest.NewRequest(http.MethodPost, "/api/webhook/discord", bytes.NewReader(pingBody))
+	pingReq.Header.Set("X-Signature-Ed25519", pingSig)
+	pingReq.Header.Set("X-Signature-Timestamp", ts)
+	pingRec := httptest.NewRecorder()
+	fullSrv.Handler().ServeHTTP(pingRec, pingReq)
+	var pingResp webhook.DiscordInteractionResponse
+	if err := json.Unmarshal(pingRec.Body.Bytes(), &pingResp); err != nil {
+		t.Fatalf("unmarshal /ping response: %v (body=%s)", err, pingRec.Body.String())
+	}
+	if pingRec.Code != http.StatusOK || pingResp.Data == nil {
+		t.Fatalf("POST /ping status=%d body=%s", pingRec.Code, pingRec.Body.String())
+	}
+	for _, want := range []string{"**Pong!**", "1h 5m 30s", "10008950", "1.35.3", "Next Check:"} {
+		if !strings.Contains(pingResp.Data.Content, want) {
+			t.Errorf("discord /ping reply missing %q;\ngot:\n%s", want, pingResp.Data.Content)
+		}
 	}
 
 	notifyBody := []byte(`{"id":"ix1","type":2,"guild_id":"guild-1","member":{"permissions":"8"},"data":{"name":"notify-event","options":[{"name":"channel","type":7,"value":"chan-99"}]}}`)
@@ -304,5 +362,41 @@ func TestParseScheduleOffsetSeconds(t *testing.T) {
 	fromFlag, err := parseScheduleOffsetSeconds(resolveFlagOrEnv("0", "WATCHER_SCHEDULE_OFFSET_SECONDS"))
 	if err != nil || fromFlag != 0 {
 		t.Fatalf("offset from flag override = (%s, %v), want (0s, nil)", fromFlag, err)
+	}
+}
+
+func TestNewStatusProvider(t *testing.T) {
+	dir := t.TempDir()
+	store, err := savedata.LoadOrInit(filepath.Join(dir, "savedata.json"))
+	if err != nil {
+		t.Fatalf("LoadOrInit() error = %v", err)
+	}
+	statePath := filepath.Join(dir, "state.json")
+	startedAt := time.Date(2026, 11, 29, 9, 0, 0, 0, time.UTC)
+
+	provider := newStatusProvider(startedAt, store, statePath, time.Hour, 60*time.Second)
+
+	// Missing state.json falls back to savedata.Store ResVer.
+	st1 := provider()
+	if st1.ResourceVersion != savedata.DefaultResVer || st1.AppVersion != savedata.DefaultAppVer || !st1.StartedAt.Equal(startedAt) {
+		t.Fatalf("unexpected initial status from savedata fallback: %+v", st1)
+	}
+
+	// Empty LastResVer in state.json also falls back to savedata.Store ResVer.
+	if err := watcher.SaveStateAtomic(statePath, watcher.State{PendingOldResVer: "10008320"}); err != nil {
+		t.Fatalf("SaveStateAtomic(empty) error = %v", err)
+	}
+	st2 := provider()
+	if st2.ResourceVersion != savedata.DefaultResVer {
+		t.Fatalf("expected fallback to savedata ResVer when state.LastResVer is empty, got %q", st2.ResourceVersion)
+	}
+
+	// Non-empty LastResVer in state.json takes precedence and reflects live updates.
+	if err := watcher.SaveStateAtomic(statePath, watcher.State{LastResVer: "10009111"}); err != nil {
+		t.Fatalf("SaveStateAtomic(updated) error = %v", err)
+	}
+	st3 := provider()
+	if st3.ResourceVersion != "10009111" {
+		t.Fatalf("expected state.LastResVer precedence 10009111, got %q", st3.ResourceVersion)
 	}
 }

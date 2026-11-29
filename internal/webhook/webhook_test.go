@@ -327,3 +327,34 @@ func TestServerRoutesHealthAndGracefulShutdown(t *testing.T) {
 		t.Fatal("Server.Run() did not shut down in time")
 	}
 }
+
+func TestTelegramHandlerCustomPingMessage(t *testing.T) {
+	sender := &fakeChatSender{}
+	customReply := "<b>Pong!</b>\nResource Version: <code>10008999</code>"
+	h := NewTelegramHandler(TelegramConfig{
+		Sender:      sender,
+		PingMessage: func() string { return customReply },
+		Logger:      log.New(io.Discard, "", 0),
+	})
+
+	payload := []byte(`{"update_id":10,"message":{"message_id":1,"chat":{"id":42,"type":"private"},"date":1700000000,"text":"/ping"}}`)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/webhook/telegram", bytes.NewReader(payload)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if len(sender.calls) != 1 || sender.calls[0].chatID != "42" || sender.calls[0].text != customReply {
+		t.Fatalf("unexpected sender calls for custom ping: %+v", sender.calls)
+	}
+
+	// Empty custom string falls back to "Pong!".
+	customReply = "   "
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/api/webhook/telegram", bytes.NewReader(payload)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec2.Code)
+	}
+	if len(sender.calls) != 2 || sender.calls[1].text != "Pong!" {
+		t.Fatalf("expected fallback to Pong!, got %+v", sender.calls)
+	}
+}

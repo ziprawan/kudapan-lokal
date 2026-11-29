@@ -9,10 +9,99 @@ import (
 	"time"
 
 	"kudapan_lokal/internal/mdbdiff"
+	"kudapan_lokal/internal/watcher"
 	"kudapan_lokal/internal/webhook"
 )
 
 const discordFlagEphemeral = 1 << 6
+
+// BotStatus holds runtime metadata reported by /ping.
+type BotStatus struct {
+	StartedAt       time.Time
+	ResourceVersion string
+	AppVersion      string
+	CheckInterval   time.Duration
+	ScheduleOffset  time.Duration
+}
+
+// StatusProvider supplies a live BotStatus snapshot.
+type StatusProvider func() BotStatus
+
+// FormatUptime formats a duration into whole-second units without leading zeros
+// (e.g. "2d 3h 4m 5s", "45s").
+func FormatUptime(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	totalSecs := int64(d / time.Second)
+	days := totalSecs / 86400
+	hours := (totalSecs % 86400) / 3600
+	mins := (totalSecs % 3600) / 60
+	secs := totalSecs % 60
+
+	switch {
+	case days > 0:
+		return fmt.Sprintf("%dd %dh %dm %ds", days, hours, mins, secs)
+	case hours > 0:
+		return fmt.Sprintf("%dh %dm %ds", hours, mins, secs)
+	case mins > 0:
+		return fmt.Sprintf("%dm %ds", mins, secs)
+	default:
+		return fmt.Sprintf("%ds", secs)
+	}
+}
+
+// FormatPingMessage formats the Discord /ping reply with uptime, current
+// resource version, optional app version, and next scheduled check time.
+func FormatPingMessage(status BotStatus, now time.Time) string {
+	var sb strings.Builder
+	sb.WriteString("**Pong!**")
+
+	if !status.StartedAt.IsZero() {
+		uptime := now.Sub(status.StartedAt)
+		if uptime < 0 {
+			uptime = 0
+		}
+		fmt.Fprintf(&sb, "\nUptime: `%s` (started <t:%d:f>)", FormatUptime(uptime), status.StartedAt.UTC().Unix())
+	}
+
+	resVer := strings.TrimSpace(status.ResourceVersion)
+	if resVer == "" {
+		resVer = "unknown"
+	}
+	fmt.Fprintf(&sb, "\nResource Version: `%s`", resVer)
+
+	if appVer := strings.TrimSpace(status.AppVersion); appVer != "" {
+		fmt.Fprintf(&sb, "\nApp Version: `%s`", appVer)
+	}
+
+	if status.CheckInterval > 0 {
+		nextAt := watcher.NextAlignedTimeWithOffset(now, status.CheckInterval, status.ScheduleOffset)
+		nextUnix := nextAt.UTC().Unix()
+		fmt.Fprintf(&sb, "\nNext Check: <t:%d:R> (<t:%d:f>)", nextUnix, nextUnix)
+	}
+
+	return sb.String()
+}
+
+// RegisterPingCommand overrides the default /ping handler with a dynamic status reply.
+func RegisterPingCommand(handler *webhook.DiscordHandler, provider StatusProvider, nowFn func() time.Time) {
+	if handler == nil || provider == nil {
+		return
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	handler.RegisterCommand("ping", func(context.Context, webhook.DiscordInteraction) webhook.DiscordInteractionResponse {
+		return webhook.DiscordInteractionResponse{
+			Type: webhook.DiscordResponseChannelMessageWithSource,
+			Data: &webhook.DiscordInteractionResponseData{
+				Content: FormatPingMessage(provider(), nowFn()),
+			},
+		}
+	})
+}
 
 // PermissionVerifier validates whether the bot can post to a target Discord
 // channel and optionally mention a target role.
