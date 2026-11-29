@@ -576,6 +576,8 @@ func TestFormatResourceUpdateMessageAndStartTimeOrder(t *testing.T) {
 		Announce: mdbdiff.AnnounceDiff{
 			Added: []mdbdiff.AnnounceEvent{
 				{ID: 30010, AnnounceType: mdbdiff.AnnounceTypeCharacter, Title: "[Beyond the Horizon] Tokai Teio", StartTime: t0.Add(30 * time.Hour), EndTime: t0.Add(200 * time.Hour)},
+				{ID: 30020, AnnounceType: mdbdiff.AnnounceTypeCharacter, Title: "[Formula R] Maruzensky", StartTime: t0.Add(15 * time.Hour), EndTime: t0.Add(180 * time.Hour)},
+				{ID: 30030, AnnounceType: mdbdiff.AnnounceTypeSupportCard, Title: "[Piece of Mind] Super Creek", StartTime: t0.Add(25 * time.Hour), EndTime: t0.Add(190 * time.Hour)},
 			},
 			Changed: []mdbdiff.EntryChange[mdbdiff.AnnounceEvent]{
 				{
@@ -630,11 +632,42 @@ func TestFormatResourceUpdateMessageAndStartTimeOrder(t *testing.T) {
 		t.Errorf("Scenario section must only show start time, not end time:\n%s", scenarioSection)
 	}
 
-	// Verify Gacha Banner sorted by StartTime (Support Card ID=30005 at +10h before Character ID=30010 at +30h) and marks (Updated).
-	idxSupp := strings.Index(msg, "**[Support Card]** [Fire at My Heels] Kitasan Black (Updated)")
-	idxChar := strings.Index(msg, "**[Character]** [Beyond the Horizon] Tokai Teio")
-	if idxSupp < 0 || idxChar <= idxSupp {
-		t.Errorf("Gacha Banner items missing or not sorted by StartTime ascending:\n%s", msg)
+	// Verify Gacha Banner groups Character before Support Card, sorts within each group by StartTime, and marks (Updated).
+	gachaSection := strings.Split(strings.Split(msg, "## Gacha Banner")[1], "## Event Story")[0]
+	if strings.Contains(gachaSection, "**[Character]**") || strings.Contains(gachaSection, "**[Support Card]**") {
+		t.Errorf("Gacha Banner items should not duplicate inline type prefix:\n%s", gachaSection)
+	}
+	idxCharGroup := strings.Index(gachaSection, "### [Character]")
+	idxSuppGroup := strings.Index(gachaSection, "\n\n### [Support Card]")
+	if idxCharGroup < 0 || idxSuppGroup <= idxCharGroup {
+		t.Fatalf("Gacha Banner missing [Character] -> [Support Card] group headers:\n%s", gachaSection)
+	}
+	charPart := gachaSection[idxCharGroup:idxSuppGroup]
+	suppPart := gachaSection[idxSuppGroup:]
+
+	idxCharEarlier := strings.Index(charPart, "**[Formula R] Maruzensky**")
+	idxCharLater := strings.Index(charPart, "**[Beyond the Horizon] Tokai Teio**")
+	if idxCharEarlier < 0 || idxCharLater <= idxCharEarlier {
+		t.Errorf("Character group items missing or not sorted by StartTime ascending:\n%s", charPart)
+	}
+
+	idxSuppEarlier := strings.Index(suppPart, "**[Fire at My Heels] Kitasan Black (Updated)**")
+	idxSuppLater := strings.Index(suppPart, "**[Piece of Mind] Super Creek**")
+	if idxSuppEarlier < 0 || idxSuppLater <= idxSuppEarlier {
+		t.Errorf("Support Card group items missing or not sorted by StartTime ascending:\n%s", suppPart)
+	}
+
+	// Verify single-type Gacha Banner diff omits empty Character group.
+	suppOnlyDiff := &mdbdiff.DiffResult{
+		Announce: mdbdiff.AnnounceDiff{
+			Added: []mdbdiff.AnnounceEvent{
+				{ID: 30030, AnnounceType: mdbdiff.AnnounceTypeSupportCard, Title: "[Piece of Mind] Super Creek", StartTime: t0, EndTime: t0.Add(24 * time.Hour)},
+			},
+		},
+	}
+	suppOnlyMsg, ok := FormatResourceUpdateMessage(suppOnlyDiff, "")
+	if !ok || !strings.Contains(suppOnlyMsg, "### [Support Card]") || strings.Contains(suppOnlyMsg, "### [Character]") {
+		t.Errorf("expected only ### [Support Card] group for support-only diff:\n%s", suppOnlyMsg)
 	}
 
 	// Verify CM course summary and Campaign description (category 188).

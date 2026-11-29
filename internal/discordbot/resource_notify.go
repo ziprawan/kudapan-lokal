@@ -19,7 +19,8 @@ type resourceItem[T any] struct {
 // FormatResourceUpdateMessage formats a combined Discord resource update
 // notification covering Scenario, Champions Meeting, Gacha Banner, Event Story,
 // and Campaign additions and updates (sorted by StartTime ascending within each
-// section). Returns ("", false) when all five sections are empty.
+// section, with Gacha Banner entries grouped by banner type). Returns ("", false)
+// when all five sections are empty.
 func FormatResourceUpdateMessage(diff *mdbdiff.DiffResult, roleID string) (string, bool) {
 	if diff == nil {
 		return "", false
@@ -62,14 +63,7 @@ func FormatResourceUpdateMessage(diff *mdbdiff.DiffResult, roleID string) (strin
 		func(e mdbdiff.AnnounceEvent) time.Time { return e.StartTime },
 		func(e mdbdiff.AnnounceEvent) int64 { return e.ID },
 	); len(items) > 0 {
-		sections = append(sections, formatSection("Gacha Banner", items, func(entry resourceItem[mdbdiff.AnnounceEvent]) string {
-			ev := entry.item
-			title := fallbackTitle(ev.Title, "Banner", ev.ID)
-			startUnix := ev.StartTime.UTC().Unix()
-			endUnix := ev.EndTime.UTC().Unix()
-			return fmt.Sprintf("**[%s]** %s%s (<t:%d:R>)\n-# <t:%d:f> – <t:%d:f>",
-				ev.TypeLabel(), title, updatedSuffix(entry.updated), startUnix, startUnix, endUnix)
-		}))
+		sections = append(sections, formatAnnounceSection(items))
 	}
 
 	if items := combineAndSort(diff.StoryEvent.Added, diff.StoryEvent.Changed,
@@ -192,6 +186,54 @@ func combineAndSort[T any](
 		return idOf(out[i].item) < idOf(out[j].item)
 	})
 	return out
+}
+
+func formatAnnounceSection(items []resourceItem[mdbdiff.AnnounceEvent]) string {
+	if len(items) == 0 {
+		return ""
+	}
+
+	byType := make(map[int64][]resourceItem[mdbdiff.AnnounceEvent])
+	var otherTypes []int64
+	seenOther := make(map[int64]bool)
+
+	for _, entry := range items {
+		t := entry.item.AnnounceType
+		byType[t] = append(byType[t], entry)
+		if t != mdbdiff.AnnounceTypeCharacter && t != mdbdiff.AnnounceTypeSupportCard && !seenOther[t] {
+			seenOther[t] = true
+			otherTypes = append(otherTypes, t)
+		}
+	}
+	sort.Slice(otherTypes, func(i, j int) bool { return otherTypes[i] < otherTypes[j] })
+
+	typeOrder := make([]int64, 0, 2+len(otherTypes))
+	typeOrder = append(typeOrder, mdbdiff.AnnounceTypeCharacter, mdbdiff.AnnounceTypeSupportCard)
+	typeOrder = append(typeOrder, otherTypes...)
+
+	var groups []string
+	for _, t := range typeOrder {
+		groupItems := byType[t]
+		if len(groupItems) == 0 {
+			continue
+		}
+		var gb strings.Builder
+		fmt.Fprintf(&gb, "### [%s]", groupItems[0].item.TypeLabel())
+		for _, entry := range groupItems {
+			ev := entry.item
+			title := fallbackTitle(ev.Title, "Banner", ev.ID)
+			startUnix := ev.StartTime.UTC().Unix()
+			endUnix := ev.EndTime.UTC().Unix()
+			fmt.Fprintf(&gb, "\n**%s%s** (<t:%d:R>)\n-# <t:%d:f> – <t:%d:f>",
+				title, updatedSuffix(entry.updated), startUnix, startUnix, endUnix)
+		}
+		groups = append(groups, gb.String())
+	}
+
+	if len(groups) == 0 {
+		return ""
+	}
+	return "## Gacha Banner\n" + strings.Join(groups, "\n\n")
 }
 
 func formatSection[T any](heading string, items []resourceItem[T], render func(resourceItem[T]) string) string {
