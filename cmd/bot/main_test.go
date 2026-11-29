@@ -14,8 +14,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"kudapan_lokal/internal/discordbot"
+	"kudapan_lokal/internal/watcher"
 	"kudapan_lokal/internal/webhook"
 )
 
@@ -247,5 +249,60 @@ func TestWebhookEnvAndServerWiring(t *testing.T) {
 	}
 	if resRec.Code != http.StatusOK || resResp.Data == nil || !strings.Contains(resResp.Data.Content, "<#chan-100>") {
 		t.Fatalf("POST /notify-resource status=%d body=%s", resRec.Code, resRec.Body.String())
+	}
+}
+
+func TestParseScheduleOffsetSeconds(t *testing.T) {
+	validCases := []struct {
+		raw  string
+		want time.Duration
+	}{
+		{raw: "", want: 60 * time.Second},
+		{raw: "   ", want: 60 * time.Second},
+		{raw: "0", want: 0},
+		{raw: "30", want: 30 * time.Second},
+		{raw: " 120 ", want: 2 * time.Minute},
+		{raw: "3599", want: 3599 * time.Second},
+	}
+	for _, tc := range validCases {
+		got, err := parseScheduleOffsetSeconds(tc.raw)
+		if err != nil {
+			t.Fatalf("parseScheduleOffsetSeconds(%q) unexpected error: %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Errorf("parseScheduleOffsetSeconds(%q) = %s, want %s", tc.raw, got, tc.want)
+		}
+	}
+	if def, err := parseScheduleOffsetSeconds(""); err != nil || def != watcher.DefaultAlignmentOffset {
+		t.Fatalf("empty offset = (%s, %v), want (%s, nil)", def, err, watcher.DefaultAlignmentOffset)
+	}
+
+	for _, bad := range []string{"-1", "3600", "abc", "60s", "1.5"} {
+		if _, err := parseScheduleOffsetSeconds(bad); err == nil {
+			t.Errorf("parseScheduleOffsetSeconds(%q) expected error, got nil", bad)
+		}
+	}
+
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, ".env")
+	if err := os.WriteFile(envPath, []byte("WATCHER_SCHEDULE_OFFSET_SECONDS=90\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	t.Setenv("WATCHER_SCHEDULE_OFFSET_SECONDS", "")
+	_ = os.Unsetenv("WATCHER_SCHEDULE_OFFSET_SECONDS")
+
+	loaded, err := loadDotEnv(envPath, true)
+	if err != nil || !loaded {
+		t.Fatalf("loadDotEnv() = (%v, %v), want (true, nil)", loaded, err)
+	}
+
+	fromEnv, err := parseScheduleOffsetSeconds(resolveFlagOrEnv("", "WATCHER_SCHEDULE_OFFSET_SECONDS"))
+	if err != nil || fromEnv != 90*time.Second {
+		t.Fatalf("offset from .env = (%s, %v), want (1m30s, nil)", fromEnv, err)
+	}
+
+	fromFlag, err := parseScheduleOffsetSeconds(resolveFlagOrEnv("0", "WATCHER_SCHEDULE_OFFSET_SECONDS"))
+	if err != nil || fromFlag != 0 {
+		t.Fatalf("offset from flag override = (%s, %v), want (0s, nil)", fromFlag, err)
 	}
 }

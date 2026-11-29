@@ -239,7 +239,7 @@ func TestWatcherVerboseLoggingAndSchedule(t *testing.T) {
 		}
 	}
 
-	// Verify Run() logs the minute-02 aligned next schedule before arming the timer.
+	// Verify Run() logs the default 60s-offset aligned next schedule before arming the timer.
 	var runLogBuf bytes.Buffer
 	schedTime := time.Date(2026, 11, 21, 14, 50, 12, 0, time.UTC)
 	schedSvc, err := New(Config{
@@ -256,9 +256,52 @@ func TestWatcherVerboseLoggingAndSchedule(t *testing.T) {
 	if err := schedSvc.Run(runCtx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("schedSvc.Run() error = %v, want context.DeadlineExceeded", err)
 	}
-	wantSched := "next check scheduled at 2026-11-21 15:02:00 UTC (in 11m48s)"
+	wantSched := "next check scheduled at 2026-11-21 15:01:00 UTC (in 10m48s)"
 	if !strings.Contains(runLogBuf.String(), wantSched) {
 		t.Errorf("Run() logs missing %q;\ngot:\n%s", wantSched, runLogBuf.String())
+	}
+
+	// Verify WithAlignmentOffset overrides default scheduling (including 0s and 90s).
+	for _, tc := range []struct {
+		offset time.Duration
+		want   string
+	}{
+		{offset: 0, want: "next check scheduled at 2026-11-21 15:00:00 UTC (in 9m48s)"},
+		{offset: 90 * time.Second, want: "next check scheduled at 2026-11-21 15:01:30 UTC (in 11m18s)"},
+	} {
+		var offsetBuf bytes.Buffer
+		svcOffset, err := New(Config{
+			StatePath:    filepath.Join(dir, "state.json"),
+			MasterDBPath: filepath.Join(dir, "master.mdb"),
+			Interval:     time.Hour,
+			CheckOnStart: false,
+		}, store, fetcher, notifier,
+			WithLogger(log.New(&offsetBuf, "", 0)),
+			WithClock(func() time.Time { return schedTime }),
+			WithAlignmentOffset(tc.offset),
+		)
+		if err != nil {
+			t.Fatalf("New(offset=%s) error = %v", tc.offset, err)
+		}
+		ctxOffset, cancelOffset := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		err = svcOffset.Run(ctxOffset)
+		cancelOffset()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("svcOffset.Run(offset=%s) error = %v, want context.DeadlineExceeded", tc.offset, err)
+		}
+		if !strings.Contains(offsetBuf.String(), tc.want) {
+			t.Errorf("Run(offset=%s) logs missing %q;\ngot:\n%s", tc.offset, tc.want, offsetBuf.String())
+		}
+	}
+
+	// Verify New rejects invalid alignment offsets.
+	for _, badOffset := range []time.Duration{-1 * time.Second, time.Hour} {
+		if _, err := New(Config{
+			StatePath:    filepath.Join(dir, "state.json"),
+			MasterDBPath: filepath.Join(dir, "master.mdb"),
+		}, store, fetcher, notifier, WithAlignmentOffset(badOffset)); err == nil {
+			t.Fatalf("New(WithAlignmentOffset(%s)) expected error, got nil", badOffset)
+		}
 	}
 }
 
@@ -275,29 +318,29 @@ func TestNextAlignedTime(t *testing.T) {
 			name:     "mid hour +07:00",
 			now:      time.Date(2026, 11, 22, 14, 50, 12, 0, wib),
 			interval: time.Hour,
-			want:     time.Date(2026, 11, 22, 15, 2, 0, 0, wib),
-			wantWait: 11*time.Minute + 48*time.Second,
+			want:     time.Date(2026, 11, 22, 15, 1, 0, 0, wib),
+			wantWait: 10*time.Minute + 48*time.Second,
 		},
 		{
 			name:     "top of hour before offset +07:00",
 			now:      time.Date(2026, 11, 22, 15, 0, 0, 0, wib),
 			interval: time.Hour,
-			want:     time.Date(2026, 11, 22, 15, 2, 0, 0, wib),
-			wantWait: 2 * time.Minute,
+			want:     time.Date(2026, 11, 22, 15, 1, 0, 0, wib),
+			wantWait: time.Minute,
 		},
 		{
 			name:     "exact aligned target +07:00",
-			now:      time.Date(2026, 11, 22, 15, 2, 0, 0, wib),
+			now:      time.Date(2026, 11, 22, 15, 1, 0, 0, wib),
 			interval: time.Hour,
-			want:     time.Date(2026, 11, 22, 16, 2, 0, 0, wib),
+			want:     time.Date(2026, 11, 22, 16, 1, 0, 0, wib),
 			wantWait: time.Hour,
 		},
 		{
 			name:     "midnight rollover +07:00",
 			now:      time.Date(2026, 11, 22, 23, 59, 59, 0, wib),
 			interval: time.Hour,
-			want:     time.Date(2026, 11, 23, 0, 2, 0, 0, wib),
-			wantWait: 2*time.Minute + time.Second,
+			want:     time.Date(2026, 11, 23, 0, 1, 0, 0, wib),
+			wantWait: time.Minute + time.Second,
 		},
 		{
 			name:     "sub-hour interval",
@@ -313,6 +356,87 @@ func TestNextAlignedTime(t *testing.T) {
 			got := NextAlignedTime(tc.now, tc.interval)
 			if !got.Equal(tc.want) {
 				t.Errorf("NextAlignedTime(%v, %s) = %v, want %v", tc.now, tc.interval, got, tc.want)
+			}
+			if wait := got.Sub(tc.now); wait != tc.wantWait {
+				t.Errorf("wait = %s, want %s", wait, tc.wantWait)
+			}
+		})
+	}
+}
+
+func TestNextAlignedTimeWithOffset(t *testing.T) {
+	wib := time.FixedZone("WIB", 7*3600)
+	cases := []struct {
+		name     string
+		now      time.Time
+		interval time.Duration
+		offset   time.Duration
+		want     time.Time
+		wantWait time.Duration
+	}{
+		{
+			name:     "0s offset mid hour",
+			now:      time.Date(2026, 11, 22, 14, 50, 12, 0, wib),
+			interval: time.Hour,
+			offset:   0,
+			want:     time.Date(2026, 11, 22, 15, 0, 0, 0, wib),
+			wantWait: 9*time.Minute + 48*time.Second,
+		},
+		{
+			name:     "0s offset exact hour",
+			now:      time.Date(2026, 11, 22, 15, 0, 0, 0, wib),
+			interval: time.Hour,
+			offset:   0,
+			want:     time.Date(2026, 11, 22, 16, 0, 0, 0, wib),
+			wantWait: time.Hour,
+		},
+		{
+			name:     "30s offset between :00:00 and :00:30",
+			now:      time.Date(2026, 11, 22, 15, 0, 10, 0, wib),
+			interval: time.Hour,
+			offset:   30 * time.Second,
+			want:     time.Date(2026, 11, 22, 15, 0, 30, 0, wib),
+			wantWait: 20 * time.Second,
+		},
+		{
+			name:     "60s offset between :00:00 and :01:00",
+			now:      time.Date(2026, 11, 22, 15, 0, 45, 0, wib),
+			interval: time.Hour,
+			offset:   60 * time.Second,
+			want:     time.Date(2026, 11, 22, 15, 1, 0, 0, wib),
+			wantWait: 15 * time.Second,
+		},
+		{
+			name:     "90s offset exact boundary",
+			now:      time.Date(2026, 11, 22, 15, 1, 30, 0, wib),
+			interval: time.Hour,
+			offset:   90 * time.Second,
+			want:     time.Date(2026, 11, 22, 16, 1, 30, 0, wib),
+			wantWait: time.Hour,
+		},
+		{
+			name:     "120s offset midnight rollover",
+			now:      time.Date(2026, 11, 22, 23, 59, 59, 0, wib),
+			interval: time.Hour,
+			offset:   120 * time.Second,
+			want:     time.Date(2026, 11, 23, 0, 2, 0, 0, wib),
+			wantWait: 2*time.Minute + time.Second,
+		},
+		{
+			name:     "sub-hour interval ignores hour offset",
+			now:      time.Date(2026, 11, 22, 14, 7, 30, 0, time.UTC),
+			interval: 15 * time.Minute,
+			offset:   90 * time.Second,
+			want:     time.Date(2026, 11, 22, 14, 15, 0, 0, time.UTC),
+			wantWait: 7*time.Minute + 30*time.Second,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := NextAlignedTimeWithOffset(tc.now, tc.interval, tc.offset)
+			if !got.Equal(tc.want) {
+				t.Errorf("NextAlignedTimeWithOffset(%v, %s, %s) = %v, want %v", tc.now, tc.interval, tc.offset, got, tc.want)
 			}
 			if wait := got.Sub(tc.now); wait != tc.wantWait {
 				t.Errorf("wait = %s, want %s", wait, tc.wantWait)

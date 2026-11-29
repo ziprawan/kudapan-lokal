@@ -77,6 +77,21 @@ func resolveFlagOrEnv(flagVal, envKey string) string {
 	return strings.TrimSpace(os.Getenv(envKey))
 }
 
+func parseScheduleOffsetSeconds(raw string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return watcher.DefaultAlignmentOffset, nil
+	}
+	secs, err := strconv.Atoi(trimmed)
+	if err != nil {
+		return 0, fmt.Errorf("parse schedule offset seconds %q: %w", trimmed, err)
+	}
+	if secs < 0 || secs >= 3600 {
+		return 0, fmt.Errorf("schedule offset %d must be between 0 and 3599 seconds", secs)
+	}
+	return time.Duration(secs) * time.Second, nil
+}
+
 func buildWebhookServer(
 	cfg webhookConfig,
 	sender webhook.ChatSender,
@@ -145,6 +160,7 @@ func main() {
 		dbPath                = flag.String("db", watcher.DefaultMasterDBPath, "Path to cached baseline master.mdb")
 		seedDBPath            = flag.String("seed-db", "", "Optional path to seed initial baseline master.mdb (e.g. /mnt/bind/master.mdb)")
 		interval              = flag.Duration("interval", watcher.DefaultInterval, "Check interval (e.g. 1h)")
+		scheduleOffsetSeconds = flag.String("schedule-offset-seconds", "", "Hourly version check schedule offset in seconds past the hour (0-3599, default 60; overrides WATCHER_SCHEDULE_OFFSET_SECONDS)")
 		once                  = flag.Bool("once", false, "Run a single check and exit")
 		dryRun                = flag.Bool("dry-run", false, "Print formatted messages to stdout instead of sending to Telegram")
 		logFilePath           = flag.String("log-file", defaultLogFilePath, "Path to append logs alongside console output (empty disables file logging)")
@@ -178,6 +194,10 @@ func main() {
 
 	resolvedToken := resolveFlagOrEnv(*token, "TELEGRAM_BOT_TOKEN")
 	resolvedChatID := resolveFlagOrEnv(*chatID, "TELEGRAM_CHAT_ID")
+	resolvedScheduleOffset, err := parseScheduleOffsetSeconds(resolveFlagOrEnv(*scheduleOffsetSeconds, "WATCHER_SCHEDULE_OFFSET_SECONDS"))
+	if err != nil {
+		logger.Fatalf("invalid WATCHER_SCHEDULE_OFFSET_SECONDS: %v", err)
+	}
 	resolvedDiscordDB := resolveFlagOrEnv(*discordDBPath, "DISCORD_DB_PATH")
 	if resolvedDiscordDB == "" {
 		resolvedDiscordDB = discordbot.DefaultDBPath
@@ -192,8 +212,8 @@ func main() {
 	}
 
 	logger.Printf(
-		"starting kudapan_lokal bot (env=%q loaded=%v, savedata=%q, state=%q, db=%q, discord_db=%q, seed=%q, interval=%s, once=%v, dry_run=%v, verbose=%v, log_file=%q, webhook_listen=%q)",
-		*envPath, envLoaded, *savedataPath, *statePath, *dbPath, whCfg.DiscordDBPath, *seedDBPath, *interval, *once, *dryRun, *verbose, *logFilePath, whCfg.ListenAddr,
+		"starting kudapan_lokal bot (env=%q loaded=%v, savedata=%q, state=%q, db=%q, discord_db=%q, seed=%q, interval=%s, schedule_offset=%s, once=%v, dry_run=%v, verbose=%v, log_file=%q, webhook_listen=%q)",
+		*envPath, envLoaded, *savedataPath, *statePath, *dbPath, whCfg.DiscordDBPath, *seedDBPath, *interval, resolvedScheduleOffset, *once, *dryRun, *verbose, *logFilePath, whCfg.ListenAddr,
 	)
 
 	store, err := savedata.LoadOrInit(*savedataPath)
@@ -281,7 +301,10 @@ func main() {
 		}
 	}
 
-	svcOpts := []watcher.Option{watcher.WithLogger(logger)}
+	svcOpts := []watcher.Option{
+		watcher.WithLogger(logger),
+		watcher.WithAlignmentOffset(resolvedScheduleOffset),
+	}
 	if dcStore != nil && dcSender != nil {
 		svcOpts = append(svcOpts, watcher.WithOnUpdate(func(cbCtx context.Context, _, _ string, diff *mdbdiff.DiffResult, _ time.Time) {
 			discordbot.BroadcastResourceUpdate(cbCtx, dcStore, dcSender, diff, logger)

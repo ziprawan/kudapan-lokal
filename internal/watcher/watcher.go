@@ -21,9 +21,12 @@ const (
 	DefaultMasterDBPath = "data/master.mdb"
 	// DefaultInterval is the default polling interval (once per hour).
 	DefaultInterval = time.Hour
-	// DefaultAlignmentOffset shifts hourly checks 2 minutes past the top of the
-	// hour so upstream updates published at :00 are available when fetched.
-	DefaultAlignmentOffset = 2 * time.Minute
+	// DefaultAlignmentOffsetSeconds is the default delay in seconds past the top
+	// of the hour for hourly version checks.
+	DefaultAlignmentOffsetSeconds = 60
+	// DefaultAlignmentOffset shifts hourly checks 60 seconds past the top of the
+	// hour (:01:00) so upstream updates published at :00 are available when fetched.
+	DefaultAlignmentOffset = DefaultAlignmentOffsetSeconds * time.Second
 )
 
 // MasterFetcher abstracts masterdb.Receiver for testing.
@@ -60,13 +63,14 @@ type UpdateCallback func(ctx context.Context, oldResVer, newResVer string, diff 
 
 // Service coordinates periodic RES-VER checks, master.mdb diffing, and notifications.
 type Service struct {
-	cfg      Config
-	store    *savedata.Store
-	fetcher  MasterFetcher
-	notifier notify.Notifier
-	onUpdate UpdateCallback
-	logger   *log.Logger
-	now      func() time.Time
+	cfg             Config
+	store           *savedata.Store
+	fetcher         MasterFetcher
+	notifier        notify.Notifier
+	onUpdate        UpdateCallback
+	logger          *log.Logger
+	now             func() time.Time
+	alignmentOffset time.Duration
 }
 
 // Option customizes a Service instance.
@@ -99,6 +103,14 @@ func WithOnUpdate(fn UpdateCallback) Option {
 	}
 }
 
+// WithAlignmentOffset configures the offset past the top of the hour for
+// whole-hour schedule alignment (including 0 for exact :00:00 alignment).
+func WithAlignmentOffset(offset time.Duration) Option {
+	return func(s *Service) {
+		s.alignmentOffset = offset
+	}
+}
+
 // New constructs a watcher Service.
 func New(cfg Config, store *savedata.Store, fetcher MasterFetcher, notifier notify.Notifier, opts ...Option) (*Service, error) {
 	if store == nil {
@@ -121,34 +133,52 @@ func New(cfg Config, store *savedata.Store, fetcher MasterFetcher, notifier noti
 	}
 
 	s := &Service{
-		cfg:      cfg,
-		store:    store,
-		fetcher:  fetcher,
-		notifier: notifier,
-		logger:   log.Default(),
-		now:      time.Now,
+		cfg:             cfg,
+		store:           store,
+		fetcher:         fetcher,
+		notifier:        notifier,
+		logger:          log.Default(),
+		now:             time.Now,
+		alignmentOffset: DefaultAlignmentOffset,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
 		}
 	}
+	if s.alignmentOffset < 0 {
+		return nil, fmt.Errorf("alignment offset cannot be negative: %s", s.alignmentOffset)
+	}
+	if s.alignmentOffset >= time.Hour {
+		return nil, fmt.Errorf("alignment offset must be less than 1h: %s", s.alignmentOffset)
+	}
 	return s, nil
 }
 
 // NextAlignedTime returns the next check time strictly after now aligned to an
 // interval boundary. For whole-hour intervals (including 1h), alignment runs in
-// now's local timezone at minute 02, second 00 (e.g. HH:02:00).
+// now's local timezone at the default 60-second offset (e.g. HH:01:00).
 func NextAlignedTime(now time.Time, interval time.Duration) time.Time {
+	return NextAlignedTimeWithOffset(now, interval, DefaultAlignmentOffset)
+}
+
+// NextAlignedTimeWithOffset returns the next check time strictly after now
+// aligned to an interval boundary. For whole-hour intervals (including 1h),
+// alignment runs in now's local timezone shifted by offset past the top of the hour.
+func NextAlignedTimeWithOffset(now time.Time, interval, offset time.Duration) time.Time {
 	if interval <= 0 {
 		interval = DefaultInterval
 	}
+	if offset < 0 {
+		offset = 0
+	}
 	if interval >= time.Hour && interval%time.Hour == 0 {
-		hourTarget := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, now.Location()).Add(DefaultAlignmentOffset)
-		if hourTarget.After(now) {
-			return hourTarget
+		effectiveOffset := offset % interval
+		hourTarget := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, now.Location()).Add(effectiveOffset)
+		for !hourTarget.After(now) {
+			hourTarget = hourTarget.Add(interval)
 		}
-		return hourTarget.Add(interval)
+		return hourTarget
 	}
 	return now.Truncate(interval).Add(interval)
 }
@@ -162,8 +192,8 @@ func formatWaitDuration(d time.Duration) time.Duration {
 
 // Run runs the check loop aligned to cfg.Interval boundaries until ctx is canceled.
 func (s *Service) Run(ctx context.Context) error {
-	s.logger.Printf("watcher loop started (interval=%s, check_on_start=%v, db=%q, state=%q)",
-		s.cfg.Interval, s.cfg.CheckOnStart, s.cfg.MasterDBPath, s.cfg.StatePath)
+	s.logger.Printf("watcher loop started (interval=%s, offset=%s, check_on_start=%v, db=%q, state=%q)",
+		s.cfg.Interval, s.alignmentOffset, s.cfg.CheckOnStart, s.cfg.MasterDBPath, s.cfg.StatePath)
 
 	runCheck := func() {
 		started := s.now()
@@ -190,7 +220,7 @@ func (s *Service) Run(ctx context.Context) error {
 	var lastTarget time.Time
 	for {
 		now := s.now()
-		nextAt := NextAlignedTime(now, s.cfg.Interval)
+		nextAt := NextAlignedTimeWithOffset(now, s.cfg.Interval, s.alignmentOffset)
 		if !lastTarget.IsZero() && !nextAt.After(lastTarget) {
 			nextAt = lastTarget.Add(s.cfg.Interval)
 		}
