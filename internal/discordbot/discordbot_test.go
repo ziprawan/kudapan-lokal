@@ -593,6 +593,11 @@ func TestFormatResourceUpdateMessageAndStartTimeOrder(t *testing.T) {
 		Campaign: mdbdiff.CampaignDiff{
 			Added: []mdbdiff.CampaignEvent{
 				{CampaignID: 50, Title: "Daily Bonus", Description: "Earn 2x rewards in Daily Races!", StartTime: t0.Add(6 * time.Hour), EndTime: t0.Add(72 * time.Hour)},
+				{CampaignID: 23, TargetType: 1, EffectType1: 5, EffectValue1: 5, StartTime: t0.Add(7 * time.Hour), EndTime: t0.Add(72 * time.Hour)},
+				{CampaignID: 288, TargetType: 1, TargetID: 2, TargetName: "Unity Cup", EffectType1: 7, EffectValue1: 1, StartTime: t0.Add(8 * time.Hour), EndTime: t0.Add(72 * time.Hour)},
+				{CampaignID: 97, TargetType: 1, EffectType1: 9, EffectValue1: 1, RewardName: "[Authentic / 1928] Gold City", StartTime: t0.Add(9 * time.Hour), EndTime: t0.Add(72 * time.Hour)},
+				{CampaignID: 62, Title: "Showtime Mode", Description: "Ignored 188 desc", EffectType1: 3, EffectValue1: 1001, StartTime: t0.Add(10 * time.Hour), EndTime: t0.Add(72 * time.Hour)},
+				{CampaignID: 99, Description: "Ignored 188 fallback", EffectType1: 99, StartTime: t0.Add(11 * time.Hour), EndTime: t0.Add(72 * time.Hour)},
 			},
 		},
 	}
@@ -670,10 +675,24 @@ func TestFormatResourceUpdateMessageAndStartTimeOrder(t *testing.T) {
 		t.Errorf("expected only ### [Support Card] group for support-only diff:\n%s", suppOnlyMsg)
 	}
 
-	// Verify CM course summary and Campaign description (category 188).
-	if !strings.Contains(msg, "Tokyo Dirt 1600m Left (Winter, Snowy, Soft)") ||
-		!strings.Contains(msg, "**Earn 2x rewards in Daily Races!**") {
-		t.Errorf("missing expected CM course or Campaign description:\n%s", msg)
+	// Verify CM course summary, custom campaign text, and category 187 -> Campaign #id fallback (no category 188).
+	if !strings.Contains(msg, "Tokyo Dirt 1600m Left (Winter, Snowy, Soft)") {
+		t.Errorf("missing expected CM course summary:\n%s", msg)
+	}
+	for _, want := range []string{
+		"**Daily Bonus**",
+		"**Increased Parent Borrow to 5**",
+		"**Increased Hot Spring Ticket Chances in Unity Cup**",
+		"**Star Piece [Authentic / 1928] Gold City**",
+		"**Showtime Mode**",
+		"**Campaign #99**",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("Campaign section missing %q:\n%s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "Earn 2x rewards in Daily Races!") || strings.Contains(msg, "Ignored 188") {
+		t.Errorf("Campaign section must not render category 188 text:\n%s", msg)
 	}
 }
 

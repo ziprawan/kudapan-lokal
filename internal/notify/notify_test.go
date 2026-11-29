@@ -399,3 +399,100 @@ func TestTelegramSendMessageToChat(t *testing.T) {
 		t.Errorf("unexpected request payload: %+v", got)
 	}
 }
+
+func TestFormatCampaignCustomText(t *testing.T) {
+	now := time.Date(2026, 11, 22, 0, 0, 0, 0, time.UTC)
+
+	diff := mdbdiff.CampaignDiff{
+		Added: []mdbdiff.CampaignEvent{
+			{
+				CampaignID:   1,
+				Title:        "Increased Rewards",
+				Description:  "Should not render 188 desc",
+				TargetType:   1,
+				TargetID:     0,
+				EffectType1:  1,
+				EffectValue1: 200,
+				StartTime:    now.Add(2 * time.Hour),
+				EndTime:      now.Add(48 * time.Hour),
+			},
+			{
+				CampaignID:   288,
+				Title:        "Increased Rate for Winning Hot Spring Ticket Raffle",
+				Description:  "Should not render 188 desc",
+				TargetType:   1,
+				TargetID:     2,
+				TargetName:   "Unity Cup",
+				EffectType1:  7,
+				EffectValue1: 1,
+				StartTime:    now.Add(3 * time.Hour),
+				EndTime:      now.Add(48 * time.Hour),
+			},
+			{
+				CampaignID:   97,
+				Title:        "Race Reward Star Piece",
+				TargetType:   1,
+				EffectType1:  9,
+				EffectValue1: 1,
+				RewardName:   "[Authentic / 1928] Gold City",
+				StartTime:    now.Add(4 * time.Hour),
+				EndTime:      now.Add(48 * time.Hour),
+			},
+			{
+				CampaignID:   62,
+				Title:        "Showtime Mode",
+				Description:  "Should not render 188 desc",
+				TargetType:   1,
+				EffectType1:  3,
+				EffectValue1: 1001,
+				StartTime:    now.Add(5 * time.Hour),
+				EndTime:      now.Add(48 * time.Hour),
+			},
+			{
+				CampaignID:  99,
+				Description: "Ignored cat 188 fallback",
+				EffectType1: 99,
+				StartTime:   now.Add(6 * time.Hour),
+				EndTime:     now.Add(48 * time.Hour),
+			},
+		},
+		Changed: []mdbdiff.CampaignChange{
+			{
+				Old: mdbdiff.CampaignEvent{
+					CampaignID:   1,
+					EffectType1:  1,
+					EffectValue1: 200,
+					StartTime:    now.Add(2 * time.Hour),
+					EndTime:      now.Add(48 * time.Hour),
+				},
+				New: mdbdiff.CampaignEvent{
+					CampaignID:   1,
+					EffectType1:  1,
+					EffectValue1: 300,
+					StartTime:    now.Add(2 * time.Hour),
+					EndTime:      now.Add(48 * time.Hour),
+				},
+			},
+		},
+	}
+
+	msg, ok := FormatCampaignDiffMessage(diff, now)
+	if !ok {
+		t.Fatal("expected non-empty campaign message")
+	}
+	for _, want := range []string{
+		"<b>#1 Increased Career Rewards by 2x</b>",
+		"<b>#288 Increased Hot Spring Ticket Chances in Unity Cup</b>",
+		"<b>#97 Star Piece [Authentic / 1928] Gold City</b>",
+		"<b>#62 Showtime Mode</b>",
+		"<b>#99 Campaign #99</b>",
+		"<b>#1 Increased Career Rewards by 2x -> Increased Career Rewards by 3x</b>",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("Telegram campaign message missing %q:\n%s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "Should not render 188 desc") || strings.Contains(msg, "Ignored cat 188 fallback") {
+		t.Errorf("Telegram campaign message must not render category 188 descriptions:\n%s", msg)
+	}
+}

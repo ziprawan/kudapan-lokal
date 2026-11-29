@@ -449,6 +449,230 @@ func TestLoadChampionsDetailedCourseSummary(t *testing.T) {
 	}
 }
 
+func TestDiffCampaignEnrichment(t *testing.T) {
+	dir := t.TempDir()
+	oldPath := filepath.Join(dir, "old.mdb")
+	newPath := filepath.Join(dir, "new.mdb")
+
+	schema := []string{
+		`CREATE TABLE text_data (id INTEGER NOT NULL, category INTEGER NOT NULL, "index" INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY(category, "index"))`,
+		`CREATE TABLE campaign_data (campaign_id INTEGER PRIMARY KEY, target_type INTEGER NOT NULL, target_id INTEGER NOT NULL, effect_type_1 INTEGER NOT NULL, effect_value_1 INTEGER NOT NULL, start_time INTEGER NOT NULL, end_time INTEGER NOT NULL)`,
+		`CREATE TABLE campaign_single_race_add_reward (id INTEGER PRIMARY KEY, race_additional_reward_id INTEGER NOT NULL, item_category INTEGER NOT NULL, item_id INTEGER NOT NULL, reward_type INTEGER NOT NULL, reward_value INTEGER NOT NULL, reward_rate INTEGER NOT NULL)`,
+	}
+
+	createTestDB(t, oldPath, schema, []string{})
+	createTestDB(t, newPath, schema, []string{
+		`INSERT INTO text_data VALUES
+			(187, 187, 97, 'Race Reward Star Piece'),
+			(187, 187, 254, 'TP Cost Halved'),
+			(187, 187, 288, 'Increased Rate for Winning Hot Spring Ticket Raffle'),
+			(188, 188, 97, 'Raw desc 97'),
+			(237, 237, 1, 'URA Finale'),
+			(237, 237, 2, 'Unity Cup'),
+			(4, 4, 104001, '[Authentic / 1928] Gold City'),
+			(4, 4, 999999, 'Wrong Non-Type1 Reward')`,
+		`INSERT INTO campaign_single_race_add_reward VALUES
+			(1, 1, 102, 104001, 1, 5, 10000),
+			(2, 1, 102, 999999, 2, 5, 10000),
+			(3, 99, 102, 999999, 2, 5, 10000)`,
+		`INSERT INTO campaign_data VALUES
+			(97, 1, 0, 9, 1, 1700000000, 1700500000),
+			(254, 1, 1, 4, 15, 1700100000, 1700600000),
+			(288, 1, 2, 7, 1, 1700200000, 1700700000),
+			(299, 1, 0, 9, 99, 1700300000, 1700800000)`,
+	})
+
+	res, err := DiffFiles(oldPath, newPath)
+	if err != nil {
+		t.Fatalf("DiffFiles() error = %v", err)
+	}
+	if len(res.Campaign.Added) != 4 {
+		t.Fatalf("Campaign.Added count = %d, want 4 (%+v)", len(res.Campaign.Added), res.Campaign.Added)
+	}
+
+	byID := make(map[int64]CampaignEvent, len(res.Campaign.Added))
+	for _, ev := range res.Campaign.Added {
+		byID[ev.CampaignID] = ev
+	}
+
+	if got := byID[97]; got.TargetType != 1 || got.TargetID != 0 || got.EffectType1 != 9 || got.EffectValue1 != 1 || got.RewardName != "[Authentic / 1928] Gold City" {
+		t.Errorf("unexpected campaign 97 enrichment: %+v", got)
+	}
+	if got := byID[254]; got.TargetType != 1 || got.TargetID != 1 || got.TargetName != "URA Finale" || got.EffectValue1 != 15 {
+		t.Errorf("unexpected campaign 254 enrichment: %+v", got)
+	}
+	if got := byID[288]; got.TargetType != 1 || got.TargetID != 2 || got.TargetName != "Unity Cup" || got.EffectValue1 != 1 {
+		t.Errorf("unexpected campaign 288 enrichment: %+v", got)
+	}
+	// reward_type != 1 must be ignored.
+	if got := byID[299]; got.RewardName != "" {
+		t.Errorf("campaign 299 should ignore reward_type != 1, got RewardName=%q", got.RewardName)
+	}
+}
+
+func TestCampaignEventCustomAndDisplayText(t *testing.T) {
+	cases := []struct {
+		name       string
+		ev         CampaignEvent
+		wantCustom string
+		wantHas    bool
+		wantDisp   string
+	}{
+		{
+			name:       "type 1 integer multiplier",
+			ev:         CampaignEvent{CampaignID: 1, EffectType1: 1, EffectValue1: 200, Title: "Increased Rewards", Description: "Raw 188"},
+			wantCustom: "Increased Career Rewards by 2x",
+			wantHas:    true,
+			wantDisp:   "Increased Career Rewards by 2x",
+		},
+		{
+			name:       "type 1 single decimal",
+			ev:         CampaignEvent{CampaignID: 2, EffectType1: 1, EffectValue1: 150},
+			wantCustom: "Increased Career Rewards by 1.5x",
+			wantHas:    true,
+			wantDisp:   "Increased Career Rewards by 1.5x",
+		},
+		{
+			name:       "type 1 two decimals",
+			ev:         CampaignEvent{CampaignID: 3, EffectType1: 1, EffectValue1: 125},
+			wantCustom: "Increased Career Rewards by 1.25x",
+			wantHas:    true,
+			wantDisp:   "Increased Career Rewards by 1.25x",
+		},
+		{
+			name:       "type 1 leading zero decimal",
+			ev:         CampaignEvent{CampaignID: 4, EffectType1: 1, EffectValue1: 105},
+			wantCustom: "Increased Career Rewards by 1.05x",
+			wantHas:    true,
+			wantDisp:   "Increased Career Rewards by 1.05x",
+		},
+		{
+			name:       "type 2 daily race tickets",
+			ev:         CampaignEvent{CampaignID: 2, TargetType: 2, EffectType1: 2, EffectValue1: 3},
+			wantCustom: "+3 Daily Race Tickets",
+			wantHas:    true,
+			wantDisp:   "+3 Daily Race Tickets",
+		},
+		{
+			name:       "type 3 golshi or showtime falls back to category 187",
+			ev:         CampaignEvent{CampaignID: 62, TargetType: 1, EffectType1: 3, EffectValue1: 1001, Title: "Showtime Mode", Description: "Raw 188"},
+			wantCustom: "",
+			wantHas:    false,
+			wantDisp:   "Showtime Mode",
+		},
+		{
+			name:       "type 4 tp cost all scenario",
+			ev:         CampaignEvent{CampaignID: 124, TargetType: 1, TargetID: 0, EffectType1: 4, EffectValue1: 15},
+			wantCustom: "TP Cost Reduced to 15 in All Scenario",
+			wantHas:    true,
+			wantDisp:   "TP Cost Reduced to 15 in All Scenario",
+		},
+		{
+			name:       "type 4 tp cost specific scenario",
+			ev:         CampaignEvent{CampaignID: 254, TargetType: 1, TargetID: 1, TargetName: "URA Finale", EffectType1: 4, EffectValue1: 15},
+			wantCustom: "TP Cost Reduced to 15 in URA Finale",
+			wantHas:    true,
+			wantDisp:   "TP Cost Reduced to 15 in URA Finale",
+		},
+		{
+			name:       "type 5 parent borrow",
+			ev:         CampaignEvent{CampaignID: 23, TargetType: 1, EffectType1: 5, EffectValue1: 5},
+			wantCustom: "Increased Parent Borrow to 5",
+			wantHas:    true,
+			wantDisp:   "Increased Parent Borrow to 5",
+		},
+		{
+			name:       "type 7 hot spring all scenario",
+			ev:         CampaignEvent{CampaignID: 123, TargetType: 1, TargetID: 0, EffectType1: 7, EffectValue1: 1},
+			wantCustom: "Increased Hot Spring Ticket Chances in All Scenario",
+			wantHas:    true,
+			wantDisp:   "Increased Hot Spring Ticket Chances in All Scenario",
+		},
+		{
+			name:       "type 7 hot spring unity cup",
+			ev:         CampaignEvent{CampaignID: 288, TargetType: 1, TargetID: 2, TargetName: "Unity Cup", EffectType1: 7, EffectValue1: 1},
+			wantCustom: "Increased Hot Spring Ticket Chances in Unity Cup",
+			wantHas:    true,
+			wantDisp:   "Increased Hot Spring Ticket Chances in Unity Cup",
+		},
+		{
+			name:       "type 8 race bonus wins",
+			ev:         CampaignEvent{CampaignID: 125, TargetType: 7, EffectType1: 8, EffectValue1: 0},
+			wantCustom: "Increased Race Bonus Wins",
+			wantHas:    true,
+			wantDisp:   "Increased Race Bonus Wins",
+		},
+		{
+			name:       "type 9 star piece",
+			ev:         CampaignEvent{CampaignID: 97, TargetType: 1, EffectType1: 9, EffectValue1: 1, RewardName: "[Authentic / 1928] Gold City"},
+			wantCustom: "Star Piece [Authentic / 1928] Gold City",
+			wantHas:    true,
+			wantDisp:   "Star Piece [Authentic / 1928] Gold City",
+		},
+		{
+			name:       "type 11 all scenario bond point",
+			ev:         CampaignEvent{CampaignID: 257, TargetType: 1, TargetID: 0, EffectType1: 11, EffectValue1: 150},
+			wantCustom: "All Scenario Bond Point Increased by 1.5x",
+			wantHas:    true,
+			wantDisp:   "All Scenario Bond Point Increased by 1.5x",
+		},
+		{
+			name:       "type 11 team trial bond point",
+			ev:         CampaignEvent{CampaignID: 258, TargetType: 7, EffectType1: 11, EffectValue1: 150},
+			wantCustom: "Team Trial Bond Point Increased by 1.5x",
+			wantHas:    true,
+			wantDisp:   "Team Trial Bond Point Increased by 1.5x",
+		},
+		{
+			name:       "type 12 race retry",
+			ev:         CampaignEvent{CampaignID: 191, TargetType: 1, EffectType1: 12, EffectValue1: 2},
+			wantCustom: "Race Retry Increased to 2 Times",
+			wantHas:    true,
+			wantDisp:   "Race Retry Increased to 2 Times",
+		},
+		{
+			name:       "type 13 parent borrow monies discount",
+			ev:         CampaignEvent{CampaignID: 293, TargetType: 1, EffectType1: 13, EffectValue1: 50},
+			wantCustom: "Parent Borrow Monies Discount by 50%",
+			wantHas:    true,
+			wantDisp:   "Parent Borrow Monies Discount by 50%",
+		},
+		{
+			name:       "missing target falls back to category 187",
+			ev:         CampaignEvent{CampaignID: 500, TargetType: 99, EffectType1: 4, EffectValue1: 15, Title: "Fallback Title", Description: "Raw 188"},
+			wantCustom: "",
+			wantHas:    false,
+			wantDisp:   "Fallback Title",
+		},
+		{
+			name:       "missing reward falls back to category 187",
+			ev:         CampaignEvent{CampaignID: 501, TargetType: 1, EffectType1: 9, EffectValue1: 99, Title: "Race Reward Star Piece", Description: "Raw 188"},
+			wantCustom: "",
+			wantHas:    false,
+			wantDisp:   "Race Reward Star Piece",
+		},
+		{
+			name:       "empty category 187 falls back to Campaign #id ignoring category 188",
+			ev:         CampaignEvent{CampaignID: 502, EffectType1: 99, Description: "Should Not Be Used"},
+			wantCustom: "",
+			wantHas:    false,
+			wantDisp:   "Campaign #502",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotCustom, gotHas := tc.ev.CustomText()
+			if gotHas != tc.wantHas || gotCustom != tc.wantCustom {
+				t.Errorf("CustomText() = (%q, %v), want (%q, %v)", gotCustom, gotHas, tc.wantCustom, tc.wantHas)
+			}
+			if gotDisp := tc.ev.DisplayText(); gotDisp != tc.wantDisp {
+				t.Errorf("DisplayText() = %q, want %q", gotDisp, tc.wantDisp)
+			}
+		})
+	}
+}
+
 func createTestDB(t *testing.T, path string, ddls, inserts []string) {
 	t.Helper()
 	db, err := sql.Open("sqlite", path)

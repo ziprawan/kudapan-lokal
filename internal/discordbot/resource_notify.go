@@ -90,17 +90,10 @@ func FormatResourceUpdateMessage(diff *mdbdiff.DiffResult, roleID string) (strin
 	); len(items) > 0 {
 		sections = append(sections, formatSection("Campaign", items, func(entry resourceItem[mdbdiff.CampaignEvent]) string {
 			ev := entry.item
-			text := normalizeSingleLine(ev.Description)
-			if text == "" {
-				text = normalizeSingleLine(ev.Title)
-			}
-			if text == "" {
-				text = fmt.Sprintf("Campaign #%d", ev.CampaignID)
-			}
 			startUnix := ev.StartTime.UTC().Unix()
 			endUnix := ev.EndTime.UTC().Unix()
 			return fmt.Sprintf("**%s%s** (<t:%d:R>)\n-# <t:%d:f> – <t:%d:f>",
-				text, updatedSuffix(entry.updated), startUnix, startUnix, endUnix)
+				ev.DisplayText(), updatedSuffix(entry.updated), startUnix, startUnix, endUnix)
 		}))
 	}
 

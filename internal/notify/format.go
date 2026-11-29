@@ -184,7 +184,7 @@ func writeEntryDiffBlock[T any](
 }
 
 func formatCampaignItem(sb *strings.Builder, ev mdbdiff.CampaignEvent, nowUTC time.Time, includeCountdown bool) {
-	writeEntityHeader(sb, ev.CampaignID, "", ev.Title, ev.Description)
+	writeEntityHeader(sb, ev.CampaignID, "", ev.DisplayText(), "")
 	startUTC := ev.StartTime.UTC()
 	endUTC := ev.EndTime.UTC()
 	writeTimeLine(sb, "Start", "Starts", startUTC, startUTC, nowUTC, includeCountdown)
@@ -192,7 +192,7 @@ func formatCampaignItem(sb *strings.Builder, ev mdbdiff.CampaignEvent, nowUTC ti
 }
 
 func formatCampaignChangeItem(sb *strings.Builder, ch mdbdiff.EntryChange[mdbdiff.CampaignEvent], nowUTC time.Time) {
-	writeEntityHeader(sb, ch.New.CampaignID, ch.Old.Title, ch.New.Title, ch.New.Description)
+	writeEntityHeader(sb, ch.New.CampaignID, ch.Old.DisplayText(), ch.New.DisplayText(), "")
 	writeTimeLine(sb, "Start", "Starts", ch.Old.StartTime.UTC(), ch.New.StartTime.UTC(), nowUTC, true)
 	writeTimeLine(sb, "End", "Ends", ch.Old.EndTime.UTC(), ch.New.EndTime.UTC(), nowUTC, true)
 }
