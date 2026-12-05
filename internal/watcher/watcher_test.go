@@ -13,6 +13,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"kudapan_lokal/internal/manifestdb"
 	"kudapan_lokal/internal/masterdb"
 	"kudapan_lokal/internal/mdbdiff"
 	"kudapan_lokal/internal/savedata"
@@ -596,6 +597,113 @@ func TestWatcherOnUpdateCallback(t *testing.T) {
 	}
 	if callbackCalls != 1 {
 		t.Fatalf("callbackCalls after unchanged check = %d, want 1", callbackCalls)
+	}
+}
+
+type fakeManifestSyncer struct {
+	syncedVer string
+	syncCalls int
+	needCalls int
+	lastPath  string
+}
+
+func (f *fakeManifestSyncer) NeedsSync(dbPath, resVer string) (bool, error) {
+	f.needCalls++
+	f.lastPath = dbPath
+	return f.syncedVer != resVer, nil
+}
+
+func (f *fakeManifestSyncer) Sync(_ context.Context, dbPath string, rv *masterdb.ResourceVersionInfo) (*manifestdb.SyncResult, error) {
+	f.syncCalls++
+	f.lastPath = dbPath
+	created := f.syncedVer == ""
+	f.syncedVer = rv.ResourceVersion
+	return &manifestdb.SyncResult{
+		ResourceVersion:  rv.ResourceVersion,
+		Created:          created,
+		FetchedManifests: 2,
+		Added:            10,
+	}, nil
+}
+
+func TestWatcherManifestSyncLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	store, err := savedata.LoadOrInit(filepath.Join(dir, "savedata.json"))
+	if err != nil {
+		t.Fatalf("LoadOrInit() error = %v", err)
+	}
+
+	v1DB := filepath.Join(dir, "v1.mdb")
+	v2DB := filepath.Join(dir, "v2.mdb")
+	createWatcherTestDB(t, v1DB, false)
+	createWatcherTestDB(t, v2DB, true)
+
+	statePath := filepath.Join(dir, "state.json")
+	masterPath := filepath.Join(dir, "master.mdb")
+	manifestPath := filepath.Join(dir, "manifest.db")
+
+	fetcher := &fakeFetcher{resVer: "10008790", srcDB: v1DB}
+	notifier := &fakeNotifier{}
+	syncer := &fakeManifestSyncer{}
+
+	svc, err := New(Config{
+		StatePath:    statePath,
+		MasterDBPath: masterPath,
+		Interval:     time.Hour,
+	}, store, fetcher, notifier,
+		WithClock(func() time.Time { return time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC) }),
+		WithManifestSync(manifestPath, syncer),
+	)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	// 1. Initial baseline initializes master.mdb AND creates manifest.db.
+	resInit, err := svc.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce(init) error = %v", err)
+	}
+	if !resInit.BaselineInitialized || resInit.ManifestSync == nil || !resInit.ManifestSync.Created || syncer.syncCalls != 1 || syncer.lastPath != manifestPath {
+		t.Fatalf("expected initial manifest sync: res=%+v syncer=%+v", resInit, syncer)
+	}
+
+	// 2. Unchanged RES-VER with existing up-to-date manifest.db skips Sync.
+	resSkip, err := svc.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce(skip) error = %v", err)
+	}
+	if resSkip.Updated || resSkip.ManifestSync != nil || syncer.syncCalls != 1 {
+		t.Fatalf("expected manifest sync skipped when up to date: res=%+v syncer=%+v", resSkip, syncer)
+	}
+
+	// 3. Unchanged RES-VER when manifest.db is missing (simulated via cleared syncedVer) recreates manifest.db.
+	syncer.syncedVer = ""
+	resRecreate, err := svc.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce(recreate) error = %v", err)
+	}
+	if resRecreate.Updated || resRecreate.ManifestSync == nil || !resRecreate.ManifestSync.Created || syncer.syncCalls != 2 {
+		t.Fatalf("expected manifest sync on missing DB during unchanged RES-VER: res=%+v syncer=%+v", resRecreate, syncer)
+	}
+
+	// 4. New RES-VER updates manifest.db before notifications; retry after notify failure does not re-sync manifest.db.
+	fetcher.resVer = "10008800"
+	fetcher.srcDB = v2DB
+	notifier.failOn = 1
+	if _, err := svc.RunOnce(context.Background()); err == nil {
+		t.Fatal("expected error when notifier fails")
+	}
+	if syncer.syncCalls != 3 || syncer.syncedVer != "10008800" {
+		t.Fatalf("expected manifest sync to commit before notification failure: syncer=%+v", syncer)
+	}
+
+	notifier.failOn = 0
+	resUpd, err := svc.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce(retry after notify fail) error = %v", err)
+	}
+	if !resUpd.Updated || syncer.syncCalls != 3 {
+		t.Fatalf("expected retry not to re-sync already updated manifest.db: res=%+v syncer=%+v", resUpd, syncer)
 	}
 }
 

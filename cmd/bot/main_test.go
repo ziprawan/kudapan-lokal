@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"kudapan_lokal/internal/discordbot"
+	"kudapan_lokal/internal/manifestdb"
 	"kudapan_lokal/internal/savedata"
 	"kudapan_lokal/internal/watcher"
 	"kudapan_lokal/internal/webhook"
@@ -398,5 +399,30 @@ func TestNewStatusProvider(t *testing.T) {
 	st3 := provider()
 	if st3.ResourceVersion != "10009111" {
 		t.Fatalf("expected state.LastResVer precedence 10009111, got %q", st3.ResourceVersion)
+	}
+}
+
+func TestManifestDBPathResolution(t *testing.T) {
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, ".env")
+	if err := os.WriteFile(envPath, []byte("MANIFEST_DB_PATH=custom/manifest.sqlite\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	t.Setenv("MANIFEST_DB_PATH", "")
+	_ = os.Unsetenv("MANIFEST_DB_PATH")
+
+	if got := resolveFlagOrEnv("", "MANIFEST_DB_PATH"); got != "" {
+		t.Fatalf("unset MANIFEST_DB_PATH = %q, want empty (falls back to %q)", got, manifestdb.DefaultDBPath)
+	}
+
+	loaded, err := loadDotEnv(envPath, true)
+	if err != nil || !loaded {
+		t.Fatalf("loadDotEnv() = (%v, %v), want (true, nil)", loaded, err)
+	}
+	if got := resolveFlagOrEnv("", "MANIFEST_DB_PATH"); got != "custom/manifest.sqlite" {
+		t.Fatalf("MANIFEST_DB_PATH from .env = %q, want custom/manifest.sqlite", got)
+	}
+	if got := resolveFlagOrEnv("flag/override.db", "MANIFEST_DB_PATH"); got != "flag/override.db" {
+		t.Fatalf("MANIFEST_DB_PATH flag override = %q, want flag/override.db", got)
 	}
 }

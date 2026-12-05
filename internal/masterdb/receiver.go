@@ -48,10 +48,18 @@ type MasterInfo struct {
 	Checksum        int64
 }
 
-type manifestEntry struct {
-	Name     string
-	Size     int64
-	Checksum int64
+// ManifestEntry represents a decoded row from a BSV manifest file.
+// For 3-column pointer manifests (root, Windows), only Name, Length, and
+// Checksum are populated. For 6- or 7-column category manifests, Dependencies,
+// BundleGroup, AssetKind, and EncryptionKey are populated as well.
+type ManifestEntry struct {
+	Name          string
+	Dependencies  string
+	BundleGroup   uint32
+	AssetKind     uint32
+	Length        int64
+	Checksum      int64
+	EncryptionKey uint64
 }
 
 type simplifiedEntry struct {
@@ -247,22 +255,26 @@ func (r *Receiver) CheckResourceVersion(ctx context.Context) (*ResourceVersionIn
 	}, nil
 }
 
-// ResolveManifest traverses the root -> platform -> master manifests for rv and
-// returns the resolved master.mdb.lz4 download metadata.
-func (r *Receiver) ResolveManifest(ctx context.Context, rv *ResourceVersionInfo) (*MasterInfo, error) {
+func (r *Receiver) resolveCDNBase(cdnBase string) string {
+	base := normalizeCDNBaseURL(cdnBase)
+	if base == "" {
+		base = r.cdnBaseURL
+	}
+	if base == "" {
+		base = DefaultCDNBaseURL
+	}
+	return base
+}
+
+// FetchWindowsManifest fetches root.manifest.bsv for rv, locates the configured
+// platform entry (default "Windows"), and fetches/decodes that platform manifest.
+func (r *Receiver) FetchWindowsManifest(ctx context.Context, rv *ResourceVersionInfo) ([]ManifestEntry, error) {
 	if rv == nil || strings.TrimSpace(rv.ResourceVersion) == "" {
 		return nil, errors.New("resource version info cannot be nil or empty")
 	}
 	resVer := strings.TrimSpace(rv.ResourceVersion)
-	cdnBase := normalizeCDNBaseURL(rv.CDNBaseURL)
-	if cdnBase == "" {
-		cdnBase = r.cdnBaseURL
-	}
-	if cdnBase == "" {
-		cdnBase = DefaultCDNBaseURL
-	}
+	cdnBase := r.resolveCDNBase(rv.CDNBaseURL)
 
-	// 1. Fetch root.manifest.bsv and select platform entry (default "Windows").
 	rootURL := fmt.Sprintf("%s%s/manifests/manifestdat/root.manifest.bsv", cdnBase, resVer)
 	r.logf("fetching root manifest: %s", rootURL)
 	rootEntries, err := r.fetchManifestEntries(ctx, rootURL)
@@ -274,13 +286,45 @@ func (r *Receiver) ResolveManifest(ctx context.Context, rv *ResourceVersionInfo)
 		return nil, fmt.Errorf("platform %q not found in root manifest", r.platform)
 	}
 
-	// 2. Fetch platform manifest and select "master" entry.
-	platformHash := CalHName(platformEntry.Checksum, platformEntry.Size, platformEntry.Name)
+	platformHash := CalHName(platformEntry.Checksum, platformEntry.Length, platformEntry.Name)
 	platformURL := manifestCDNURL(cdnBase, platformHash)
 	r.logf("fetching %s manifest (%d root entries): %s", r.platform, len(rootEntries), platformURL)
 	platformEntries, err := r.fetchManifestEntries(ctx, platformURL)
 	if err != nil {
 		return nil, fmt.Errorf("fetch %s manifest (%s): %w", r.platform, platformURL, err)
+	}
+	return platformEntries, nil
+}
+
+// FetchSubManifest downloads and decodes a category manifest identified by hashName
+// from the CDN's resources/Manifest path.
+func (r *Receiver) FetchSubManifest(ctx context.Context, cdnBase, hashName string) ([]ManifestEntry, error) {
+	hashName = strings.TrimSpace(hashName)
+	if len(hashName) < 2 {
+		return nil, fmt.Errorf("invalid manifest hash name %q", hashName)
+	}
+	url := manifestCDNURL(r.resolveCDNBase(cdnBase), hashName)
+	r.logf("fetching sub-manifest %s: %s", hashName, url)
+	entries, err := r.fetchManifestEntries(ctx, url)
+	if err != nil {
+		return nil, fmt.Errorf("fetch sub-manifest %s (%s): %w", hashName, url, err)
+	}
+	return entries, nil
+}
+
+// ResolveManifest traverses the root -> platform -> master manifests for rv and
+// returns the resolved master.mdb.lz4 download metadata.
+func (r *Receiver) ResolveManifest(ctx context.Context, rv *ResourceVersionInfo) (*MasterInfo, error) {
+	if rv == nil || strings.TrimSpace(rv.ResourceVersion) == "" {
+		return nil, errors.New("resource version info cannot be nil or empty")
+	}
+	resVer := strings.TrimSpace(rv.ResourceVersion)
+	cdnBase := r.resolveCDNBase(rv.CDNBaseURL)
+
+	// 1-2. Fetch root.manifest.bsv -> platform manifest (default "Windows") and select "master".
+	platformEntries, err := r.FetchWindowsManifest(ctx, rv)
+	if err != nil {
+		return nil, err
 	}
 	masterManifestEntry, ok := findEntry(platformEntries, masterManifestEntryName)
 	if !ok {
@@ -288,7 +332,7 @@ func (r *Receiver) ResolveManifest(ctx context.Context, rv *ResourceVersionInfo)
 	}
 
 	// 3. Fetch master manifest and select "master.mdb.lz4" entry.
-	masterHash := CalHName(masterManifestEntry.Checksum, masterManifestEntry.Size, masterManifestEntry.Name)
+	masterHash := CalHName(masterManifestEntry.Checksum, masterManifestEntry.Length, masterManifestEntry.Name)
 	masterManifestURL := manifestCDNURL(cdnBase, masterHash)
 	r.logf("fetching master manifest (%d %s entries): %s", len(platformEntries), r.platform, masterManifestURL)
 	masterEntries, err := r.fetchManifestEntries(ctx, masterManifestURL)
@@ -300,18 +344,18 @@ func (r *Receiver) ResolveManifest(ctx context.Context, rv *ResourceVersionInfo)
 		return nil, fmt.Errorf("%q entry not found in master manifest", masterDBAssetName)
 	}
 
-	mdbHash := CalHName(mdbEntry.Checksum, mdbEntry.Size, mdbEntry.Name)
+	mdbHash := CalHName(mdbEntry.Checksum, mdbEntry.Length, mdbEntry.Name)
 	mdbURL := genericCDNURL(cdnBase, mdbHash)
 	r.logf("resolved %s (hash=%s, compressed_size=%d bytes, url=%s)",
-		masterDBAssetName, mdbHash, mdbEntry.Size, mdbURL)
+		masterDBAssetName, mdbHash, mdbEntry.Length, mdbURL)
 
 	return &MasterInfo{
 		ResourceVersion: resVer,
 		CDNBaseURL:      cdnBase,
-		Platform:        platformEntry.Name,
+		Platform:        r.platform,
 		HashName:        mdbHash,
 		URL:             mdbURL,
-		CompressedSize:  mdbEntry.Size,
+		CompressedSize:  mdbEntry.Length,
 		Checksum:        mdbEntry.Checksum,
 	}, nil
 }
@@ -373,7 +417,7 @@ func (r *Receiver) DownloadMasterInfo(ctx context.Context, info *MasterInfo, dst
 	return nil
 }
 
-func (r *Receiver) fetchManifestEntries(ctx context.Context, url string) ([]manifestEntry, error) {
+func (r *Receiver) fetchManifestEntries(ctx context.Context, url string) ([]ManifestEntry, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -399,56 +443,92 @@ func (r *Receiver) fetchManifestEntries(ctx context.Context, url string) ([]mani
 	if err != nil {
 		return nil, err
 	}
-	return decodeManifestEntries(bsvData)
+	return DecodeManifest(bsvData)
 }
 
-func decodeManifestEntries(bsvData []byte) ([]manifestEntry, error) {
+// DecodeManifest parses raw BSV manifest bytes (3-, 6-, or 7-column layouts,
+// as well as empty 0-row manifests) into ManifestEntry records.
+func DecodeManifest(bsvData []byte) ([]ManifestEntry, error) {
 	rd, err := bsv.NewReader(bsvData)
 	if err != nil {
 		return nil, err
 	}
+	if rd.RowCount() == 0 {
+		return nil, nil
+	}
 	cols := len(rd.Header().Schemas)
+
+	capHint := int(rd.RowCount())
+	if rd.RowCount() > 65536 {
+		capHint = 65536
+	}
+	out := make([]ManifestEntry, 0, capHint)
 
 	switch cols {
 	case 3:
-		rows, err := bsv.Decode[simplifiedEntry](bsvData)
-		if err != nil {
-			return nil, err
+		var row simplifiedEntry
+		for {
+			ok, err := rd.NextInto(&row)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return out, nil
+			}
+			out = append(out, ManifestEntry{
+				Name:     row.Name,
+				Length:   row.Size,
+				Checksum: row.Checksum,
+			})
 		}
-		out := make([]manifestEntry, len(rows))
-		for i, row := range rows {
-			out[i] = manifestEntry(row)
-		}
-		return out, nil
 
 	case 6:
-		rows, err := bsv.Decode[assetEntry6](bsvData)
-		if err != nil {
-			return nil, err
+		var row assetEntry6
+		for {
+			ok, err := rd.NextInto(&row)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return out, nil
+			}
+			out = append(out, ManifestEntry{
+				Name:         row.Name,
+				Dependencies: row.Deps,
+				BundleGroup:  row.Group,
+				AssetKind:    row.Priority,
+				Length:       row.Size,
+				Checksum:     row.Checksum,
+			})
 		}
-		out := make([]manifestEntry, len(rows))
-		for i, row := range rows {
-			out[i] = manifestEntry{Name: row.Name, Size: row.Size, Checksum: row.Checksum}
-		}
-		return out, nil
 
 	case 7:
-		rows, err := bsv.Decode[assetEntry7](bsvData)
-		if err != nil {
-			return nil, err
+		var row assetEntry7
+		for {
+			ok, err := rd.NextInto(&row)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return out, nil
+			}
+			out = append(out, ManifestEntry{
+				Name:          row.Name,
+				Dependencies:  row.Deps,
+				BundleGroup:   row.Group,
+				AssetKind:     row.Priority,
+				Length:        row.Size,
+				Checksum:      row.Checksum,
+				EncryptionKey: row.Extra,
+			})
 		}
-		out := make([]manifestEntry, len(rows))
-		for i, row := range rows {
-			out[i] = manifestEntry{Name: row.Name, Size: row.Size, Checksum: row.Checksum}
-		}
-		return out, nil
 
 	default:
 		return nil, fmt.Errorf("unsupported manifest column count %d", cols)
 	}
 }
 
-func findEntry(entries []manifestEntry, name string) (manifestEntry, bool) {
+func findEntry(entries []ManifestEntry, name string) (ManifestEntry, bool) {
 	for _, e := range entries {
 		if e.Name == name {
 			return e, true
@@ -459,7 +539,7 @@ func findEntry(entries []manifestEntry, name string) (manifestEntry, bool) {
 			return e, true
 		}
 	}
-	return manifestEntry{}, false
+	return ManifestEntry{}, false
 }
 
 func manifestCDNURL(cdnBase, hashName string) string {

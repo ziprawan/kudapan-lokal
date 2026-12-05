@@ -332,6 +332,149 @@ func TestDownloadMasterRejectsNonSQLite(t *testing.T) {
 	}
 }
 
+func TestDecodeManifestFixturesAndZeroRows(t *testing.T) {
+	// Empty 0-row BSV (matching 31-byte compressed manifests like campaign/all/font).
+	emptyBSV := assembleBSV(0, 0, 17, []bsv.ColumnSchema{
+		{Type: bsv.TypeText},
+		{Type: bsv.TypeText},
+		{Type: bsv.TypeUInt},
+		{Type: bsv.TypeUInt},
+		{Type: bsv.TypeULong},
+		{Type: bsv.TypeUNumFixed, FixedSize: 8},
+		{Type: bsv.TypeUInt64},
+	}, nil)
+	emptyEntries, err := DecodeManifest(emptyBSV)
+	if err != nil || len(emptyEntries) != 0 {
+		t.Fatalf("DecodeManifest(0 rows) = (%d entries, %v), want (0, nil)", len(emptyEntries), err)
+	}
+
+	// Real master.manifest.bz4 fixture.
+	masterRaw, err := os.ReadFile(filepath.Join("..", "bsv", "testdata", "master.manifest.bz4"))
+	if err != nil {
+		t.Fatalf("ReadFile(master.manifest.bz4) error = %v", err)
+	}
+	masterBSV, err := DecompressMaybeLZ4(masterRaw)
+	if err != nil {
+		t.Fatalf("DecompressMaybeLZ4(master) error = %v", err)
+	}
+	masterEntries, err := DecodeManifest(masterBSV)
+	if err != nil {
+		t.Fatalf("DecodeManifest(master) error = %v", err)
+	}
+	if len(masterEntries) != 1 || masterEntries[0].Name != "master.mdb.lz4" || masterEntries[0].Length != 5596375 || masterEntries[0].Checksum != -3653133251020749795 {
+		t.Fatalf("unexpected masterEntries: %+v", masterEntries)
+	}
+
+	// Real story.manifest.bz4 fixture (32,383 rows, high-bit uint64 EncryptionKey).
+	storyRaw, err := os.ReadFile(filepath.Join("..", "bsv", "testdata", "story.manifest.bz4"))
+	if err != nil {
+		t.Fatalf("ReadFile(story.manifest.bz4) error = %v", err)
+	}
+	storyBSV, err := DecompressMaybeLZ4(storyRaw)
+	if err != nil {
+		t.Fatalf("DecompressMaybeLZ4(story) error = %v", err)
+	}
+	storyEntries, err := DecodeManifest(storyBSV)
+	if err != nil {
+		t.Fatalf("DecodeManifest(story) error = %v", err)
+	}
+	if len(storyEntries) != 32383 {
+		t.Fatalf("len(storyEntries) = %d, want 32383", len(storyEntries))
+	}
+	first := storyEntries[0]
+	if first.Name != "sourceresources/story/still/02/0001/020001011_00/effect/still_mat_020001011_00_paper_c_add" ||
+		first.Dependencies != "shader" ||
+		first.Length != 15986 ||
+		first.Checksum != -7190844285056306615 ||
+		first.EncryptionKey != 13341976769169932169 {
+		t.Fatalf("unexpected first story entry: %+v", first)
+	}
+
+	// 6-column legacy asset manifest (no encryption_key column).
+	var row6 bytes.Buffer
+	row6.WriteString("asset/a")
+	row6.WriteByte(0)
+	row6.WriteString("dep1;dep2")
+	row6.WriteByte(0)
+	row6.Write(encodeVLQ(4))  // bundle_group
+	row6.Write(encodeVLQ(12)) // asset_kind
+	row6.Write(encodeVLQ(9876))
+	var cs6 [8]byte
+	neg42 := int64(-42)
+	binary.BigEndian.PutUint64(cs6[:], uint64(neg42))
+	row6.Write(cs6[:])
+	bsv6 := assembleBSV(1, 64, 16, []bsv.ColumnSchema{
+		{Type: bsv.TypeText},
+		{Type: bsv.TypeText},
+		{Type: bsv.TypeUInt},
+		{Type: bsv.TypeUInt},
+		{Type: bsv.TypeULong},
+		{Type: bsv.TypeUNumFixed, FixedSize: 8},
+	}, row6.Bytes())
+	entries6, err := DecodeManifest(bsv6)
+	if err != nil || len(entries6) != 1 {
+		t.Fatalf("DecodeManifest(6-col) = (%+v, %v)", entries6, err)
+	}
+	if entries6[0].Name != "asset/a" || entries6[0].Dependencies != "dep1;dep2" ||
+		entries6[0].BundleGroup != 4 || entries6[0].AssetKind != 12 ||
+		entries6[0].Length != 9876 || entries6[0].Checksum != -42 || entries6[0].EncryptionKey != 0 {
+		t.Fatalf("unexpected 6-col entry: %+v", entries6[0])
+	}
+}
+
+func TestFetchWindowsAndSubManifest(t *testing.T) {
+	store, err := savedata.LoadOrInit(filepath.Join(t.TempDir(), "savedata.json"))
+	if err != nil {
+		t.Fatalf("LoadOrInit() error = %v", err)
+	}
+
+	subBSV := buildMasterBSV7("master.mdb.lz4", 1234, 5678)
+	subLZ4 := compressLZ4Frame(t, subBSV)
+	subHash := CalHName(99, int64(len(subLZ4)), "master")
+
+	winBSV := buildSimpleBSV([]simplifiedEntry{{Name: "master", Size: int64(len(subLZ4)), Checksum: 99}})
+	winLZ4 := compressLZ4Frame(t, winBSV)
+	winHash := CalHName(88, int64(len(winLZ4)), "Windows")
+
+	rootBSV := buildSimpleBSV([]simplifiedEntry{{Name: "Windows", Size: int64(len(winLZ4)), Checksum: 88}})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/dl/vertical/10009999/manifests/manifestdat/root.manifest.bsv":
+			_, _ = w.Write(rootBSV)
+		case fmt.Sprintf("/dl/vertical/resources/Manifest/%s/%s", winHash[:2], winHash):
+			_, _ = w.Write(winLZ4)
+		case fmt.Sprintf("/dl/vertical/resources/Manifest/%s/%s", subHash[:2], subHash):
+			_, _ = w.Write(subLZ4)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	recv, err := New(store, nil, WithCDNBaseURL(srv.URL+"/dl/vertical/"), WithHTTPClient(srv.Client()))
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	rv := &ResourceVersionInfo{ResourceVersion: "10009999", CDNBaseURL: srv.URL + "/dl/vertical/"}
+	winEntries, err := recv.FetchWindowsManifest(context.Background(), rv)
+	if err != nil {
+		t.Fatalf("FetchWindowsManifest() error = %v", err)
+	}
+	if len(winEntries) != 1 || winEntries[0].Name != "master" || winEntries[0].Checksum != 99 {
+		t.Fatalf("unexpected winEntries: %+v", winEntries)
+	}
+
+	subEntries, err := recv.FetchSubManifest(context.Background(), rv.CDNBaseURL, subHash)
+	if err != nil {
+		t.Fatalf("FetchSubManifest() error = %v", err)
+	}
+	if len(subEntries) != 1 || subEntries[0].Name != "master.mdb.lz4" || subEntries[0].Length != 1234 || subEntries[0].Checksum != 5678 {
+		t.Fatalf("unexpected subEntries: %+v", subEntries)
+	}
+}
+
 func compressLZ4Frame(t *testing.T, src []byte) []byte {
 	t.Helper()
 	var buf bytes.Buffer

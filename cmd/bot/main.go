@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"kudapan_lokal/internal/discordbot"
+	"kudapan_lokal/internal/manifestdb"
 	"kudapan_lokal/internal/masterdb"
 	"kudapan_lokal/internal/mdbdiff"
 	"kudapan_lokal/internal/notify"
@@ -236,6 +237,7 @@ func main() {
 		discordAppID          = flag.String("discord-app-id", "", "Optional Discord application ID (overrides DISCORD_APP_ID)")
 		discordBotToken       = flag.String("discord-bot-token", "", "Optional Discord bot token (overrides DISCORD_BOT_TOKEN)")
 		discordDBPath         = flag.String("discord-db", "", "Path to Discord bot SQLite database (defaults to data/discord.db; overrides DISCORD_DB_PATH)")
+		manifestDBPath        = flag.String("manifest-db", "", "Path to manifest SQLite database (defaults to data/manifest.db; overrides MANIFEST_DB_PATH)")
 		savedataPath          = flag.String("savedata", savedata.DefaultFilePath, "Path to savedata.json")
 		statePath             = flag.String("state", watcher.DefaultStatePath, "Path to watcher state.json")
 		dbPath                = flag.String("db", watcher.DefaultMasterDBPath, "Path to cached baseline master.mdb")
@@ -285,6 +287,10 @@ func main() {
 	if resolvedDiscordDB == "" {
 		resolvedDiscordDB = discordbot.DefaultDBPath
 	}
+	resolvedManifestDB := resolveFlagOrEnv(*manifestDBPath, "MANIFEST_DB_PATH")
+	if resolvedManifestDB == "" {
+		resolvedManifestDB = manifestdb.DefaultDBPath
+	}
 	whCfg := webhookConfig{
 		ListenAddr:            resolveFlagOrEnv(*listenAddr, "WEBHOOK_LISTEN_ADDR"),
 		TelegramWebhookSecret: resolveFlagOrEnv(*telegramWebhookSecret, "TELEGRAM_WEBHOOK_SECRET"),
@@ -295,8 +301,8 @@ func main() {
 	}
 
 	logger.Printf(
-		"starting kudapan_lokal bot (env=%q loaded=%v, savedata=%q, state=%q, db=%q, discord_db=%q, seed=%q, interval=%s, schedule_offset=%s, once=%v, dry_run=%v, verbose=%v, log_file=%q, webhook_listen=%q)",
-		*envPath, envLoaded, *savedataPath, *statePath, *dbPath, whCfg.DiscordDBPath, *seedDBPath, *interval, resolvedScheduleOffset, *once, *dryRun, *verbose, *logFilePath, whCfg.ListenAddr,
+		"starting kudapan_lokal bot (env=%q loaded=%v, savedata=%q, state=%q, db=%q, manifest_db=%q, discord_db=%q, seed=%q, interval=%s, schedule_offset=%s, once=%v, dry_run=%v, verbose=%v, log_file=%q, webhook_listen=%q)",
+		*envPath, envLoaded, *savedataPath, *statePath, *dbPath, resolvedManifestDB, whCfg.DiscordDBPath, *seedDBPath, *interval, resolvedScheduleOffset, *once, *dryRun, *verbose, *logFilePath, whCfg.ListenAddr,
 	)
 
 	store, err := savedata.LoadOrInit(*savedataPath)
@@ -384,9 +390,19 @@ func main() {
 		}
 	}
 
+	var manifestOpts []manifestdb.SyncOption
+	if *verbose {
+		manifestOpts = append(manifestOpts, manifestdb.WithLogger(logger))
+	}
+	manifestSyncer, err := manifestdb.NewSyncer(recv, manifestOpts...)
+	if err != nil {
+		logger.Fatalf("init manifestdb syncer: %v", err)
+	}
+
 	svcOpts := []watcher.Option{
 		watcher.WithLogger(logger),
 		watcher.WithAlignmentOffset(resolvedScheduleOffset),
+		watcher.WithManifestSync(resolvedManifestDB, manifestSyncer),
 	}
 	if dcStore != nil && dcSender != nil {
 		svcOpts = append(svcOpts, watcher.WithOnUpdate(func(cbCtx context.Context, _, _ string, diff *mdbdiff.DiffResult, _ time.Time) {

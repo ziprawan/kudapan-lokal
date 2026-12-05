@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"kudapan_lokal/internal/manifestdb"
 	"kudapan_lokal/internal/masterdb"
 	"kudapan_lokal/internal/mdbdiff"
 	"kudapan_lokal/internal/notify"
@@ -36,6 +37,12 @@ type MasterFetcher interface {
 	DownloadMasterInfo(ctx context.Context, info *masterdb.MasterInfo, dstPath string) error
 }
 
+// ManifestSyncer abstracts manifestdb.Syncer for testing.
+type ManifestSyncer interface {
+	NeedsSync(dbPath, resVer string) (bool, error)
+	Sync(ctx context.Context, dbPath string, rv *masterdb.ResourceVersionInfo) (*manifestdb.SyncResult, error)
+}
+
 // Config configures the hourly resource watcher.
 type Config struct {
 	StatePath        string
@@ -54,6 +61,7 @@ type CheckResult struct {
 	BaselineInitialized bool
 	Updated             bool
 	Diff                *mdbdiff.DiffResult
+	ManifestSync        *manifestdb.SyncResult
 	SentMessages        []string
 }
 
@@ -68,6 +76,8 @@ type Service struct {
 	fetcher         MasterFetcher
 	notifier        notify.Notifier
 	onUpdate        UpdateCallback
+	manifestDBPath  string
+	manifestSyncer  ManifestSyncer
 	logger          *log.Logger
 	now             func() time.Time
 	alignmentOffset time.Duration
@@ -108,6 +118,20 @@ func WithOnUpdate(fn UpdateCallback) Option {
 func WithAlignmentOffset(offset time.Duration) Option {
 	return func(s *Service) {
 		s.alignmentOffset = offset
+	}
+}
+
+// WithManifestSync enables automatic creation and incremental synchronization
+// of the SQLite manifest database at dbPath during each watcher check.
+func WithManifestSync(dbPath string, syncer ManifestSyncer) Option {
+	return func(s *Service) {
+		if syncer != nil {
+			if dbPath == "" {
+				dbPath = manifestdb.DefaultDBPath
+			}
+			s.manifestDBPath = dbPath
+			s.manifestSyncer = syncer
+		}
 	}
 }
 
@@ -301,13 +325,20 @@ func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 		return nil, err
 	}
 	if hasBaseline && st.LastResVer != "" && rv.ResourceVersion == st.LastResVer {
-		s.logger.Printf("[check] RES-VER=%s matches local baseline; skipping manifest and database fetches",
-			rv.ResourceVersion)
+		manifestRes, err := s.syncManifestDBIfNeeded(ctx, rv)
+		if err != nil {
+			return nil, err
+		}
+		if manifestRes == nil {
+			s.logger.Printf("[check] RES-VER=%s matches local baseline; skipping manifest and database fetches",
+				rv.ResourceVersion)
+		}
 		return &CheckResult{
-			CheckedAt: checkedAt,
-			OldResVer: st.LastResVer,
-			NewResVer: rv.ResourceVersion,
-			Updated:   false,
+			CheckedAt:    checkedAt,
+			OldResVer:    st.LastResVer,
+			NewResVer:    rv.ResourceVersion,
+			Updated:      false,
+			ManifestSync: manifestRes,
 		}, nil
 	}
 
@@ -321,10 +352,15 @@ func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 		}
 		s.logger.Printf("[check] baseline saved to %q and state updated (%s = %s)",
 			s.cfg.MasterDBPath, s.cfg.StatePath, rv.ResourceVersion)
+		manifestRes, err := s.syncManifestDBIfNeeded(ctx, rv)
+		if err != nil {
+			return nil, err
+		}
 		return &CheckResult{
 			CheckedAt:           checkedAt,
 			NewResVer:           rv.ResourceVersion,
 			BaselineInitialized: true,
+			ManifestSync:        manifestRes,
 		}, nil
 	}
 
@@ -361,6 +397,11 @@ func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 		for _, td := range diff.Tables {
 			s.logger.Printf("[check]   table %s: +%d / -%d / ~%d", td.Table, td.Added, td.Deleted, td.Changed)
 		}
+	}
+
+	manifestRes, err := s.syncManifestDBIfNeeded(ctx, rv)
+	if err != nil {
+		return nil, err
 	}
 
 	var sent []string
@@ -413,8 +454,32 @@ func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 		NewResVer:    info.ResourceVersion,
 		Updated:      true,
 		Diff:         diff,
+		ManifestSync: manifestRes,
 		SentMessages: sent,
 	}, nil
+}
+
+func (s *Service) syncManifestDBIfNeeded(ctx context.Context, rv *masterdb.ResourceVersionInfo) (*manifestdb.SyncResult, error) {
+	if s.manifestSyncer == nil {
+		return nil, nil
+	}
+	needs, err := s.manifestSyncer.NeedsSync(s.manifestDBPath, rv.ResourceVersion)
+	if err != nil {
+		return nil, fmt.Errorf("check manifest db %q: %w", s.manifestDBPath, err)
+	}
+	if !needs {
+		return nil, nil
+	}
+	s.logger.Printf("[check] syncing manifest database %q for RES-VER=%s...", s.manifestDBPath, rv.ResourceVersion)
+	res, err := s.manifestSyncer.Sync(ctx, s.manifestDBPath, rv)
+	if err != nil {
+		return nil, fmt.Errorf("sync manifest db %q: %w", s.manifestDBPath, err)
+	}
+	if res != nil {
+		s.logger.Printf("[check] manifest database synced (res_ver=%s, created=%v, manifests=%d fetched/%d skipped, rows +%d / ~%d / -%d)",
+			res.ResourceVersion, res.Created, res.FetchedManifests, res.SkippedManifests, res.Added, res.Updated, res.Deleted)
+	}
+	return res, nil
 }
 
 func (s *Service) resolveAndDownload(ctx context.Context, rv *masterdb.ResourceVersionInfo, dstPath string) (*masterdb.MasterInfo, error) {
