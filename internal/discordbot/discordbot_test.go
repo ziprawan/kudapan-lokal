@@ -850,11 +850,13 @@ func TestFormatUptimeAndPingCommand(t *testing.T) {
 		"**Game Size (Windows)**",
 		"First-time Download: `14.15 GB` (167,795 files)",
 		"Full Download: `28.73 GB` (187,401 files)",
-		"Remaining After First-time: `14.58 GB` (19,606 files)",
 	} {
 		if !strings.Contains(full, want) {
 			t.Errorf("FormatPingMessage(full) missing %q;\ngot:\n%s", want, full)
 		}
+	}
+	if strings.Contains(full, "Remaining After First-time") {
+		t.Errorf("FormatPingMessage(full) should omit Remaining After First-time;\ngot:\n%s", full)
 	}
 
 	minimal := FormatPingMessage(BotStatus{}, now)

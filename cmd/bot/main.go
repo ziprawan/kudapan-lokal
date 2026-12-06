@@ -167,8 +167,7 @@ func formatTelegramPingMessage(status discordbot.BotStatus, now time.Time) strin
 	if len(status.DownloadSizes) > 0 {
 		first, hasFirst := manifestdb.FindSummary(status.DownloadSizes, manifestdb.CategoryFirstTimeDownload)
 		full, hasFull := manifestdb.FindSummary(status.DownloadSizes, manifestdb.CategoryFullDownload)
-		rem, hasRem := manifestdb.FindSummary(status.DownloadSizes, manifestdb.CategoryFullDownloadRemaining)
-		if hasFirst || hasFull || hasRem {
+		if hasFirst || hasFull {
 			sb.WriteString("\n\n<b>Game Size (Windows)</b>")
 			if hasFirst {
 				fmt.Fprintf(&sb, "\nFirst-time Download: <code>%s</code> (%s files)",
@@ -177,10 +176,6 @@ func formatTelegramPingMessage(status discordbot.BotStatus, now time.Time) strin
 			if hasFull {
 				fmt.Fprintf(&sb, "\nFull Download: <code>%s</code> (%s files)",
 					manifestdb.FormatBinarySize(full.TotalBytes), manifestdb.FormatCount(full.FileCount))
-			}
-			if hasRem {
-				fmt.Fprintf(&sb, "\nRemaining After First-time: <code>%s</code> (%s files)",
-					manifestdb.FormatBinarySize(rem.TotalBytes), manifestdb.FormatCount(rem.FileCount))
 			}
 		}
 	}

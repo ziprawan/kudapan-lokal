@@ -86,8 +86,7 @@ func FormatPingMessage(status BotStatus, now time.Time) string {
 	if len(status.DownloadSizes) > 0 {
 		first, hasFirst := manifestdb.FindSummary(status.DownloadSizes, manifestdb.CategoryFirstTimeDownload)
 		full, hasFull := manifestdb.FindSummary(status.DownloadSizes, manifestdb.CategoryFullDownload)
-		rem, hasRem := manifestdb.FindSummary(status.DownloadSizes, manifestdb.CategoryFullDownloadRemaining)
-		if hasFirst || hasFull || hasRem {
+		if hasFirst || hasFull {
 			sb.WriteString("\n\n**Game Size (Windows)**")
 			if hasFirst {
 				fmt.Fprintf(&sb, "\nFirst-time Download: `%s` (%s files)",
@@ -96,10 +95,6 @@ func FormatPingMessage(status BotStatus, now time.Time) string {
 			if hasFull {
 				fmt.Fprintf(&sb, "\nFull Download: `%s` (%s files)",
 					manifestdb.FormatBinarySize(full.TotalBytes), manifestdb.FormatCount(full.FileCount))
-			}
-			if hasRem {
-				fmt.Fprintf(&sb, "\nRemaining After First-time: `%s` (%s files)",
-					manifestdb.FormatBinarySize(rem.TotalBytes), manifestdb.FormatCount(rem.FileCount))
 			}
 		}
 	}

@@ -249,11 +249,14 @@ func TestWebhookEnvAndServerWiring(t *testing.T) {
 	}
 	for _, want := range []string{
 		"<b>Pong!</b>", "1h 5m 30s", "10008950", "1.35.3", "2026-11-29 12:01:00 UTC",
-		"<b>Game Size (Windows)</b>", "<code>14.15 GB</code> (167,795 files)", "<code>28.73 GB</code> (187,401 files)", "<code>14.58 GB</code> (19,606 files)",
+		"<b>Game Size (Windows)</b>", "<code>14.15 GB</code> (167,795 files)", "<code>28.73 GB</code> (187,401 files)",
 	} {
 		if !strings.Contains(tgRecorder.messages[0].text, want) {
 			t.Errorf("telegram /ping reply missing %q;\ngot:\n%s", want, tgRecorder.messages[0].text)
 		}
+	}
+	if strings.Contains(tgRecorder.messages[0].text, "Remaining After First-time") {
+		t.Errorf("telegram /ping reply should omit Remaining After First-time;\ngot:\n%s", tgRecorder.messages[0].text)
 	}
 
 	body := []byte(`{"type":1}`)
@@ -284,11 +287,14 @@ func TestWebhookEnvAndServerWiring(t *testing.T) {
 	}
 	for _, want := range []string{
 		"**Pong!**", "1h 5m 30s", "10008950", "1.35.3", "Next Check:",
-		"**Game Size (Windows)**", "`14.15 GB` (167,795 files)", "`28.73 GB` (187,401 files)", "`14.58 GB` (19,606 files)",
+		"**Game Size (Windows)**", "`14.15 GB` (167,795 files)", "`28.73 GB` (187,401 files)",
 	} {
 		if !strings.Contains(pingResp.Data.Content, want) {
 			t.Errorf("discord /ping reply missing %q;\ngot:\n%s", want, pingResp.Data.Content)
 		}
+	}
+	if strings.Contains(pingResp.Data.Content, "Remaining After First-time") {
+		t.Errorf("discord /ping reply should omit Remaining After First-time;\ngot:\n%s", pingResp.Data.Content)
 	}
 
 	notifyBody := []byte(`{"id":"ix1","type":2,"guild_id":"guild-1","member":{"permissions":"8"},"data":{"name":"notify-event","options":[{"name":"channel","type":7,"value":"chan-99"}]}}`)
