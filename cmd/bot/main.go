@@ -440,7 +440,10 @@ func main() {
 			MasterDBPath: *dbPath,
 			Interval:     *interval,
 			CheckOnStart: true,
-		}, dcStore, dcSender, discordbot.WithLogger(logger))
+		}, dcStore, dcSender,
+			discordbot.WithLogger(logger),
+			discordbot.WithAlignmentOffset(resolvedScheduleOffset),
+		)
 		if err != nil {
 			logger.Fatalf("init discord scheduler: %v", err)
 		}

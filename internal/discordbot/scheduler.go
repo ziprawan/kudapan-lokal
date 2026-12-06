@@ -49,14 +49,23 @@ func WithClock(now func() time.Time) SchedulerOption {
 	}
 }
 
+// WithAlignmentOffset configures the offset past the top of the hour for
+// whole-hour schedule alignment (including 0 for exact :00:00 alignment).
+func WithAlignmentOffset(offset time.Duration) SchedulerOption {
+	return func(s *Scheduler) {
+		s.alignmentOffset = offset
+	}
+}
+
 // Scheduler periodically checks master.mdb for Champions Meeting round starts
 // and broadcasts notifications to configured Discord guild channels.
 type Scheduler struct {
-	cfg    SchedulerConfig
-	store  *Store
-	sender MessageSender
-	logger *log.Logger
-	now    func() time.Time
+	cfg             SchedulerConfig
+	store           *Store
+	sender          MessageSender
+	logger          *log.Logger
+	now             func() time.Time
+	alignmentOffset time.Duration
 }
 
 // NewScheduler constructs a Champions Meeting Discord notification Scheduler.
@@ -75,25 +84,32 @@ func NewScheduler(cfg SchedulerConfig, store *Store, sender MessageSender, opts 
 	}
 
 	s := &Scheduler{
-		cfg:    cfg,
-		store:  store,
-		sender: sender,
-		logger: log.Default(),
-		now:    time.Now,
+		cfg:             cfg,
+		store:           store,
+		sender:          sender,
+		logger:          log.Default(),
+		now:             time.Now,
+		alignmentOffset: watcher.DefaultAlignmentOffset,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
 		}
 	}
+	if s.alignmentOffset < 0 {
+		return nil, fmt.Errorf("alignment offset cannot be negative: %s", s.alignmentOffset)
+	}
+	if s.alignmentOffset >= time.Hour {
+		return nil, fmt.Errorf("alignment offset must be less than 1h: %s", s.alignmentOffset)
+	}
 	return s, nil
 }
 
-// Run runs the hourly Champions Meeting check loop aligned via watcher.NextAlignedTime
-// until ctx is canceled.
+// Run runs the hourly Champions Meeting check loop aligned via
+// watcher.NextAlignedTimeWithOffset until ctx is canceled.
 func (s *Scheduler) Run(ctx context.Context) error {
-	s.logger.Printf("discord scheduler started (interval=%s, check_on_start=%v, db=%q)",
-		s.cfg.Interval, s.cfg.CheckOnStart, s.cfg.MasterDBPath)
+	s.logger.Printf("discord scheduler started (interval=%s, offset=%s, check_on_start=%v, db=%q)",
+		s.cfg.Interval, s.alignmentOffset, s.cfg.CheckOnStart, s.cfg.MasterDBPath)
 
 	runOnce := func() {
 		sent, err := s.RunOnce(ctx)
@@ -120,7 +136,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	var lastTarget time.Time
 	for {
 		now := s.now()
-		nextAt := watcher.NextAlignedTime(now, s.cfg.Interval)
+		nextAt := watcher.NextAlignedTimeWithOffset(now, s.cfg.Interval, s.alignmentOffset)
 		if !lastTarget.IsZero() && !nextAt.After(lastTarget) {
 			nextAt = lastTarget.Add(s.cfg.Interval)
 		}

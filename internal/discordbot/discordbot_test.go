@@ -900,3 +900,71 @@ func TestFormatUptimeAndPingCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestSchedulerAlignmentOffset(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenStore(filepath.Join(dir, "discord.db"))
+	if err != nil {
+		t.Fatalf("OpenStore() error = %v", err)
+	}
+	defer store.Close()
+
+	sender := &fakeSender{}
+	schedTime := time.Date(2026, 12, 6, 14, 50, 12, 0, time.UTC)
+
+	cases := []struct {
+		name string
+		opts []SchedulerOption
+		want string
+	}{
+		{
+			name: "default 60s offset",
+			want: "[discord-schedule] next check scheduled at 2026-12-06 15:01:00 UTC (in 10m48s)",
+		},
+		{
+			name: "0s offset",
+			opts: []SchedulerOption{WithAlignmentOffset(0)},
+			want: "[discord-schedule] next check scheduled at 2026-12-06 15:00:00 UTC (in 9m48s)",
+		},
+		{
+			name: "90s offset",
+			opts: []SchedulerOption{WithAlignmentOffset(90 * time.Second)},
+			want: "[discord-schedule] next check scheduled at 2026-12-06 15:01:30 UTC (in 11m18s)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			opts := append([]SchedulerOption{
+				WithLogger(log.New(&logBuf, "", 0)),
+				WithClock(func() time.Time { return schedTime }),
+			}, tc.opts...)
+			sched, err := NewScheduler(SchedulerConfig{
+				MasterDBPath: filepath.Join(dir, "missing.mdb"),
+				Interval:     time.Hour,
+				CheckOnStart: false,
+			}, store, sender, opts...)
+			if err != nil {
+				t.Fatalf("NewScheduler() error = %v", err)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			if err := sched.Run(ctx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("Run() error = %v, want context.DeadlineExceeded", err)
+			}
+			if !strings.Contains(logBuf.String(), tc.want) {
+				t.Errorf("logs missing %q;\ngot:\n%s", tc.want, logBuf.String())
+			}
+		})
+	}
+
+	for _, bad := range []time.Duration{-1 * time.Second, time.Hour} {
+		if _, err := NewScheduler(SchedulerConfig{
+			MasterDBPath: filepath.Join(dir, "missing.mdb"),
+		}, store, sender, WithAlignmentOffset(bad)); err == nil {
+			t.Fatalf("NewScheduler(WithAlignmentOffset(%s)) expected error, got nil", bad)
+		}
+	}
+}
