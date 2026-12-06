@@ -224,6 +224,11 @@ func TestWebhookEnvAndServerWiring(t *testing.T) {
 			AppVersion:      "1.35.3",
 			CheckInterval:   time.Hour,
 			ScheduleOffset:  60 * time.Second,
+			DownloadSizes: []manifestdb.DownloadSummary{
+				{Category: manifestdb.CategoryFirstTimeDownload, FileCount: 167795, TotalBytes: 15193491341},
+				{Category: manifestdb.CategoryFullDownload, FileCount: 187401, TotalBytes: 30850809757},
+				{Category: manifestdb.CategoryFullDownloadRemaining, FileCount: 19606, TotalBytes: 15657318416},
+			},
 		}
 	}
 	tgRecorder := &recordingChatSender{}
@@ -242,7 +247,10 @@ func TestWebhookEnvAndServerWiring(t *testing.T) {
 	if len(tgRecorder.messages) != 1 || tgRecorder.messages[0].chatID != "999" {
 		t.Fatalf("expected 1 telegram /ping reply, got %+v", tgRecorder.messages)
 	}
-	for _, want := range []string{"<b>Pong!</b>", "1h 5m 30s", "10008950", "1.35.3", "2026-11-29 12:01:00 UTC"} {
+	for _, want := range []string{
+		"<b>Pong!</b>", "1h 5m 30s", "10008950", "1.35.3", "2026-11-29 12:01:00 UTC",
+		"<b>Game Size (Windows)</b>", "<code>14.15 GB</code> (167,795 files)", "<code>28.73 GB</code> (187,401 files)", "<code>14.58 GB</code> (19,606 files)",
+	} {
 		if !strings.Contains(tgRecorder.messages[0].text, want) {
 			t.Errorf("telegram /ping reply missing %q;\ngot:\n%s", want, tgRecorder.messages[0].text)
 		}
@@ -274,7 +282,10 @@ func TestWebhookEnvAndServerWiring(t *testing.T) {
 	if pingRec.Code != http.StatusOK || pingResp.Data == nil {
 		t.Fatalf("POST /ping status=%d body=%s", pingRec.Code, pingRec.Body.String())
 	}
-	for _, want := range []string{"**Pong!**", "1h 5m 30s", "10008950", "1.35.3", "Next Check:"} {
+	for _, want := range []string{
+		"**Pong!**", "1h 5m 30s", "10008950", "1.35.3", "Next Check:",
+		"**Game Size (Windows)**", "`14.15 GB` (167,795 files)", "`28.73 GB` (187,401 files)", "`14.58 GB` (19,606 files)",
+	} {
 		if !strings.Contains(pingResp.Data.Content, want) {
 			t.Errorf("discord /ping reply missing %q;\ngot:\n%s", want, pingResp.Data.Content)
 		}
@@ -373,9 +384,10 @@ func TestNewStatusProvider(t *testing.T) {
 		t.Fatalf("LoadOrInit() error = %v", err)
 	}
 	statePath := filepath.Join(dir, "state.json")
+	manifestDBPath := filepath.Join(dir, "manifest.db")
 	startedAt := time.Date(2026, 11, 29, 9, 0, 0, 0, time.UTC)
 
-	provider := newStatusProvider(startedAt, store, statePath, time.Hour, 60*time.Second)
+	provider := newStatusProvider(startedAt, store, statePath, manifestDBPath, time.Hour, 60*time.Second)
 
 	// Missing state.json falls back to savedata.Store ResVer.
 	st1 := provider()

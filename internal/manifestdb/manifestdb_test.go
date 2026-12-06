@@ -291,3 +291,176 @@ func TestSyncAtomicityOnFetchFailure(t *testing.T) {
 		t.Fatalf("expected DB to remain cleanly at 10001 after failed v2 sync: needs=%v err=%v", needs, err)
 	}
 }
+
+func TestSizeBreakdownTransitiveDepsAndBackfill(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "manifest.db")
+
+	masterCP := masterdb.ManifestEntry{Name: "master", Length: 10, Checksum: 1}
+	storyCP := masterdb.ManifestEntry{Name: "story", Length: 20, Checksum: 2}
+	soundCP := masterdb.ManifestEntry{Name: "sound", Length: 30, Checksum: 3}
+
+	masterHash := masterdb.CalHName(masterCP.Checksum, masterCP.Length, masterCP.Name)
+	storyHash := masterdb.CalHName(storyCP.Checksum, storyCP.Length, storyCP.Name)
+	soundHash := masterdb.CalHName(soundCP.Checksum, soundCP.Length, soundCP.Name)
+
+	src := &fakeManifestSource{
+		winEntries: []masterdb.ManifestEntry{masterCP, storyCP, soundCP},
+		subManifests: map[string][]masterdb.ManifestEntry{
+			masterHash: {
+				{Name: "master.mdb.lz4", BundleGroup: 0, Length: 500, Checksum: 10},
+			},
+			storyHash: {
+				// Direct DownloadLogin -> depends on dep_a (bg=0) -> depends on dep_b (bg=0).
+				{Name: "story/login_asset", Dependencies: "story/dep_a", BundleGroup: GroupDownloadLogin, Length: 1000, Checksum: 11},
+				{Name: "story/dep_a", Dependencies: "story/dep_b", BundleGroup: 0, Length: 200, Checksum: 12},
+				{Name: "story/dep_b", Dependencies: "", BundleGroup: 0, Length: 300, Checksum: 13},
+				// Full-only optional asset (not in DownloadLogin or its deps).
+				{Name: "story/optional", Dependencies: "", BundleGroup: 0, Length: 4000, Checksum: 14},
+				// Excluded by DeleteOnLogin (1) and DelayRelease (32).
+				{Name: "story/deleted_on_login", Dependencies: "", BundleGroup: GroupDeleteOnLogin, Length: 9000, Checksum: 15},
+				{Name: "story/delayed", Dependencies: "", BundleGroup: GroupDownloadLogin | GroupDelayRelease, Length: 8000, Checksum: 16},
+			},
+			soundHash: {
+				// Tutorial | DownloadLogin -> included in first-time download.
+				{Name: "sound/bgm_tut", Dependencies: "", BundleGroup: GroupDownloadLogin | GroupTutorial, Length: 2000, Checksum: 21},
+				// Tutorial only -> in full download, NOT in first-time download.
+				{Name: "sound/tut_only", Dependencies: "", BundleGroup: GroupTutorial, Length: 600, Checksum: 22},
+			},
+		},
+	}
+
+	res, err := Sync(context.Background(), dbPath, &masterdb.ResourceVersionInfo{ResourceVersion: "10001"}, src)
+	if err != nil {
+		t.Fatalf("Sync() error = %v", err)
+	}
+	if res.SizeBreakdown == nil {
+		t.Fatal("expected SizeBreakdown populated on SyncResult")
+	}
+
+	// Expected totals:
+	// - first_time_download: master(500) + login_asset(1000) + dep_a(200) + dep_b(300) + bgm_tut(2000) = 4000 bytes, 5 files.
+	// - full_download: first_time(4000, 5) + optional(4000, 1) + tut_only(600, 1) = 8600 bytes, 7 files.
+	// - full_download_remaining: 4600 bytes, 2 files.
+	// - all_entries: 8600 + deleted_on_login(9000) + delayed(8000) = 25600 bytes, 9 files.
+	summary, err := ReadDownloadSummary(dbPath)
+	if err != nil {
+		t.Fatalf("ReadDownloadSummary() error = %v", err)
+	}
+	checkCat := func(cat string, wantFiles int, wantBytes int64) {
+		t.Helper()
+		ds, ok := FindSummary(summary, cat)
+		if !ok {
+			t.Fatalf("missing category %q in %+v", cat, summary)
+		}
+		if ds.FileCount != wantFiles || ds.TotalBytes != wantBytes {
+			t.Errorf("%s = (%d files, %d bytes), want (%d files, %d bytes)", cat, ds.FileCount, ds.TotalBytes, wantFiles, wantBytes)
+		}
+	}
+	checkCat(CategoryFirstTimeDownload, 5, 4000)
+	checkCat(CategoryFullDownload, 7, 8600)
+	checkCat(CategoryFullDownloadRemaining, 2, 4600)
+	checkCat(CategoryAllEntries, 9, 25600)
+
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	types, err := store.ListTypeSizes(context.Background())
+	if err != nil {
+		store.Close()
+		t.Fatalf("ListTypeSizes() error = %v", err)
+	}
+	if len(types) != 3 {
+		store.Close()
+		t.Fatalf("len(types) = %d, want 3: %+v", len(types), types)
+	}
+	// Ordered by total_bytes DESC: story (22500), sound (2600), master (500).
+	if types[0].ManifestType != "story" || types[0].TotalFiles != 6 || types[0].TotalBytes != 22500 ||
+		types[0].FirstTimeFiles != 3 || types[0].FirstTimeBytes != 1500 ||
+		types[0].FullDownloadFiles != 4 || types[0].FullDownloadBytes != 5500 {
+		t.Errorf("unexpected story TypeSize: %+v", types[0])
+	}
+	if types[1].ManifestType != "sound" || types[1].TotalFiles != 2 || types[1].TotalBytes != 2600 ||
+		types[1].FirstTimeFiles != 1 || types[1].FirstTimeBytes != 2000 ||
+		types[1].FullDownloadFiles != 2 || types[1].FullDownloadBytes != 2600 {
+		t.Errorf("unexpected sound TypeSize: %+v", types[1])
+	}
+	if types[2].ManifestType != "master" || types[2].FirstTimeBytes != 500 || types[2].FullDownloadBytes != 500 {
+		t.Errorf("unexpected master TypeSize: %+v", types[2])
+	}
+
+	// Simulate an older manifest.db that predates the size breakdown tables.
+	if _, err := store.db.Exec(`DROP TABLE manifest_type_sizes; DROP TABLE download_size_summary;`); err != nil {
+		store.Close()
+		t.Fatalf("DROP TABLE error = %v", err)
+	}
+	store.Close()
+
+	if emptySum, err := ReadDownloadSummary(dbPath); err != nil || len(emptySum) != 0 {
+		t.Fatalf("ReadDownloadSummary(dropped) = (%+v, %v), want (nil, nil)", emptySum, err)
+	}
+
+	backfilled, bd, err := EnsureSizeBreakdown(context.Background(), dbPath)
+	if err != nil || !backfilled || bd == nil {
+		t.Fatalf("EnsureSizeBreakdown(dropped) = (%v, %+v, %v), want (true, non-nil, nil)", backfilled, bd, err)
+	}
+	// Second call must be a no-op.
+	backfilled2, _, err := EnsureSizeBreakdown(context.Background(), dbPath)
+	if err != nil || backfilled2 {
+		t.Fatalf("EnsureSizeBreakdown(already populated) = (%v, %v), want (false, nil)", backfilled2, err)
+	}
+
+	if got := FormatBinarySize(15193491341); got != "14.15 GB" {
+		t.Errorf("FormatBinarySize(14.15 GiB) = %q, want 14.15 GB", got)
+	}
+	if got := FormatBinarySize(30850809757); got != "28.73 GB" {
+		t.Errorf("FormatBinarySize(28.73 GiB) = %q, want 28.73 GB", got)
+	}
+	if got := FormatCount(167795); got != "167,795" {
+		t.Errorf("FormatCount(167795) = %q, want 167,795", got)
+	}
+}
+
+func TestLocalManifestDBCopySizeBreakdown(t *testing.T) {
+	srcPath := filepath.Join("..", "..", "data", "manifest.db")
+	raw, err := os.ReadFile(srcPath)
+	if err != nil {
+		t.Skipf("skipping local manifest.db verification: %v", err)
+	}
+
+	copyPath := filepath.Join(t.TempDir(), "manifest.db")
+	if err := os.WriteFile(copyPath, raw, 0o644); err != nil {
+		t.Fatalf("WriteFile(copy) error = %v", err)
+	}
+
+	started := time.Now()
+	backfilled, bd, err := EnsureSizeBreakdown(context.Background(), copyPath)
+	if err != nil {
+		t.Fatalf("EnsureSizeBreakdown() error = %v", err)
+	}
+	t.Logf("EnsureSizeBreakdown(local copy): backfilled=%v elapsed=%s", backfilled, time.Since(started).Round(time.Millisecond))
+
+	summary, err := ReadDownloadSummary(copyPath)
+	if err != nil {
+		t.Fatalf("ReadDownloadSummary() error = %v", err)
+	}
+	if len(summary) != 4 {
+		t.Fatalf("len(summary) = %d, want 4", len(summary))
+	}
+	for _, s := range summary {
+		t.Logf("  %-24s files=%7d  bytes=%12d  (%s)", s.Category, s.FileCount, s.TotalBytes, FormatBinarySize(s.TotalBytes))
+	}
+
+	first, ok1 := FindSummary(summary, CategoryFirstTimeDownload)
+	full, ok2 := FindSummary(summary, CategoryFullDownload)
+	rem, ok3 := FindSummary(summary, CategoryFullDownloadRemaining)
+	if !ok1 || !ok2 || !ok3 {
+		t.Fatalf("missing expected categories in summary: %+v", summary)
+	}
+	if first.TotalBytes+rem.TotalBytes != full.TotalBytes || first.FileCount+rem.FileCount != full.FileCount {
+		t.Fatalf("first + remaining != full: first=%+v rem=%+v full=%+v", first, rem, full)
+	}
+	if bd != nil {
+		t.Logf("  manifest_type_sizes rows=%d, top=%s (%s)", len(bd.Types), bd.Types[0].ManifestType, FormatBinarySize(bd.Types[0].TotalBytes))
+	}
+}

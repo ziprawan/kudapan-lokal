@@ -36,6 +36,7 @@ type SyncResult struct {
 	Added            int
 	Updated          int
 	Deleted          int
+	SizeBreakdown    *SizeBreakdown
 }
 
 // SyncOption customizes a Syncer instance.
@@ -95,6 +96,12 @@ func NewSyncer(src ManifestSource, opts ...SyncOption) (*Syncer, error) {
 // NeedsSync reports whether dbPath does not exist or is out of date for resVer.
 func (s *Syncer) NeedsSync(dbPath, resVer string) (bool, error) {
 	return NeedsSync(dbPath, resVer)
+}
+
+// EnsureSizeBreakdown locally backfills manifest_type_sizes and
+// download_size_summary on an existing manifest.db if they are missing or empty.
+func (s *Syncer) EnsureSizeBreakdown(ctx context.Context, dbPath string) (bool, *SizeBreakdown, error) {
+	return EnsureSizeBreakdown(ctx, dbPath)
 }
 
 // Sync creates or incrementally updates the manifest SQLite database at dbPath
@@ -257,7 +264,14 @@ func (s *Syncer) Sync(ctx context.Context, dbPath string, rv *masterdb.ResourceV
 		res.Deleted += deleted
 	}
 
-	// 3. Record committed resource_version and updated_at timestamp.
+	// 3. Recompute per-manifest_type and in-game download tier size breakdowns.
+	breakdown, err := recomputeSizeBreakdownTx(ctx, tx)
+	if err != nil {
+		return nil, fmt.Errorf("recompute size breakdown: %w", err)
+	}
+	res.SizeBreakdown = breakdown
+
+	// 4. Record committed resource_version and updated_at timestamp.
 	nowUnix := strconv.FormatInt(s.now().UTC().Unix(), 10)
 	for _, kv := range [][2]string{
 		{metaKeyResourceVersion, resVer},
@@ -276,8 +290,15 @@ func (s *Syncer) Sync(ctx context.Context, dbPath string, rv *masterdb.ResourceV
 	committed = true
 
 	if s.logger != nil {
-		s.logger.Printf("[manifestdb] synced %q to RES-VER=%s (created=%v, manifests=%d fetched/%d skipped, rows +%d / ~%d / -%d)",
-			dbPath, res.ResourceVersion, res.Created, res.FetchedManifests, res.SkippedManifests, res.Added, res.Updated, res.Deleted)
+		firstSize, fullSize := "-", "-"
+		if ft, ok := FindSummary(breakdown.Summary, CategoryFirstTimeDownload); ok {
+			firstSize = FormatBinarySize(ft.TotalBytes)
+		}
+		if fl, ok := FindSummary(breakdown.Summary, CategoryFullDownload); ok {
+			fullSize = FormatBinarySize(fl.TotalBytes)
+		}
+		s.logger.Printf("[manifestdb] synced %q to RES-VER=%s (created=%v, manifests=%d fetched/%d skipped, rows +%d / ~%d / -%d, first_time=%s, full=%s)",
+			dbPath, res.ResourceVersion, res.Created, res.FetchedManifests, res.SkippedManifests, res.Added, res.Updated, res.Deleted, firstSize, fullSize)
 	}
 	return res, nil
 }

@@ -98,6 +98,7 @@ func newStatusProvider(
 	startedAt time.Time,
 	store *savedata.Store,
 	statePath string,
+	manifestDBPath string,
 	interval time.Duration,
 	scheduleOffset time.Duration,
 ) discordbot.StatusProvider {
@@ -115,12 +116,19 @@ func newStatusProvider(
 			}
 			appVer = strings.TrimSpace(meta.AppVer)
 		}
+		var downloadSizes []manifestdb.DownloadSummary
+		if strings.TrimSpace(manifestDBPath) != "" {
+			if summary, err := manifestdb.ReadDownloadSummary(manifestDBPath); err == nil {
+				downloadSizes = summary
+			}
+		}
 		return discordbot.BotStatus{
 			StartedAt:       startedAt,
 			ResourceVersion: resVer,
 			AppVersion:      appVer,
 			CheckInterval:   interval,
 			ScheduleOffset:  scheduleOffset,
+			DownloadSizes:   downloadSizes,
 		}
 	}
 }
@@ -154,6 +162,27 @@ func formatTelegramPingMessage(status discordbot.BotStatus, now time.Time) strin
 			nextAt.UTC().Format("2006-01-02 15:04:05 UTC"),
 			discordbot.FormatUptime(wait),
 		)
+	}
+
+	if len(status.DownloadSizes) > 0 {
+		first, hasFirst := manifestdb.FindSummary(status.DownloadSizes, manifestdb.CategoryFirstTimeDownload)
+		full, hasFull := manifestdb.FindSummary(status.DownloadSizes, manifestdb.CategoryFullDownload)
+		rem, hasRem := manifestdb.FindSummary(status.DownloadSizes, manifestdb.CategoryFullDownloadRemaining)
+		if hasFirst || hasFull || hasRem {
+			sb.WriteString("\n\n<b>Game Size (Windows)</b>")
+			if hasFirst {
+				fmt.Fprintf(&sb, "\nFirst-time Download: <code>%s</code> (%s files)",
+					manifestdb.FormatBinarySize(first.TotalBytes), manifestdb.FormatCount(first.FileCount))
+			}
+			if hasFull {
+				fmt.Fprintf(&sb, "\nFull Download: <code>%s</code> (%s files)",
+					manifestdb.FormatBinarySize(full.TotalBytes), manifestdb.FormatCount(full.FileCount))
+			}
+			if hasRem {
+				fmt.Fprintf(&sb, "\nRemaining After First-time: <code>%s</code> (%s files)",
+					manifestdb.FormatBinarySize(rem.TotalBytes), manifestdb.FormatCount(rem.FileCount))
+			}
+		}
 	}
 
 	return sb.String()
@@ -449,7 +478,7 @@ func main() {
 		}
 	}
 
-	statusProvider := newStatusProvider(startedAt, store, *statePath, *interval, resolvedScheduleOffset)
+	statusProvider := newStatusProvider(startedAt, store, *statePath, resolvedManifestDB, *interval, resolvedScheduleOffset)
 	webhookSrv, err := buildWebhookServer(whCfg, chatSender, dcStore, dcVerifier, *dbPath, statusProvider, time.Now, logger)
 	if err != nil {
 		logger.Fatalf("init webhook server: %v", err)

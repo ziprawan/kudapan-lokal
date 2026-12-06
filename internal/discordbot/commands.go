@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"kudapan_lokal/internal/manifestdb"
 	"kudapan_lokal/internal/mdbdiff"
 	"kudapan_lokal/internal/watcher"
 	"kudapan_lokal/internal/webhook"
@@ -22,6 +23,7 @@ type BotStatus struct {
 	AppVersion      string
 	CheckInterval   time.Duration
 	ScheduleOffset  time.Duration
+	DownloadSizes   []manifestdb.DownloadSummary
 }
 
 // StatusProvider supplies a live BotStatus snapshot.
@@ -79,6 +81,27 @@ func FormatPingMessage(status BotStatus, now time.Time) string {
 		nextAt := watcher.NextAlignedTimeWithOffset(now, status.CheckInterval, status.ScheduleOffset)
 		nextUnix := nextAt.UTC().Unix()
 		fmt.Fprintf(&sb, "\nNext Check: <t:%d:R> (<t:%d:f>)", nextUnix, nextUnix)
+	}
+
+	if len(status.DownloadSizes) > 0 {
+		first, hasFirst := manifestdb.FindSummary(status.DownloadSizes, manifestdb.CategoryFirstTimeDownload)
+		full, hasFull := manifestdb.FindSummary(status.DownloadSizes, manifestdb.CategoryFullDownload)
+		rem, hasRem := manifestdb.FindSummary(status.DownloadSizes, manifestdb.CategoryFullDownloadRemaining)
+		if hasFirst || hasFull || hasRem {
+			sb.WriteString("\n\n**Game Size (Windows)**")
+			if hasFirst {
+				fmt.Fprintf(&sb, "\nFirst-time Download: `%s` (%s files)",
+					manifestdb.FormatBinarySize(first.TotalBytes), manifestdb.FormatCount(first.FileCount))
+			}
+			if hasFull {
+				fmt.Fprintf(&sb, "\nFull Download: `%s` (%s files)",
+					manifestdb.FormatBinarySize(full.TotalBytes), manifestdb.FormatCount(full.FileCount))
+			}
+			if hasRem {
+				fmt.Fprintf(&sb, "\nRemaining After First-time: `%s` (%s files)",
+					manifestdb.FormatBinarySize(rem.TotalBytes), manifestdb.FormatCount(rem.FileCount))
+			}
+		}
 	}
 
 	return sb.String()

@@ -98,6 +98,21 @@ func Open(dbPath string) (*Store, error) {
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_manifest_entries_name
 			ON manifest_entries (name)`,
+		`CREATE TABLE IF NOT EXISTS manifest_type_sizes (
+			manifest_type       TEXT    PRIMARY KEY,
+			total_files         INTEGER NOT NULL,
+			total_bytes         INTEGER NOT NULL,
+			first_time_files    INTEGER NOT NULL,
+			first_time_bytes    INTEGER NOT NULL,
+			full_download_files INTEGER NOT NULL,
+			full_download_bytes INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS download_size_summary (
+			category    TEXT    PRIMARY KEY,
+			file_count  INTEGER NOT NULL,
+			total_bytes INTEGER NOT NULL,
+			description TEXT    NOT NULL DEFAULT ''
+		)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := db.Exec(stmt); err != nil {

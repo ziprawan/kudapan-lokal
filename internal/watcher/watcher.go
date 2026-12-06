@@ -459,6 +459,10 @@ func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 	}, nil
 }
 
+type manifestSizeBackfiller interface {
+	EnsureSizeBreakdown(ctx context.Context, dbPath string) (bool, *manifestdb.SizeBreakdown, error)
+}
+
 func (s *Service) syncManifestDBIfNeeded(ctx context.Context, rv *masterdb.ResourceVersionInfo) (*manifestdb.SyncResult, error) {
 	if s.manifestSyncer == nil {
 		return nil, nil
@@ -468,6 +472,16 @@ func (s *Service) syncManifestDBIfNeeded(ctx context.Context, rv *masterdb.Resou
 		return nil, fmt.Errorf("check manifest db %q: %w", s.manifestDBPath, err)
 	}
 	if !needs {
+		if bf, ok := s.manifestSyncer.(manifestSizeBackfiller); ok {
+			backfilled, bd, err := bf.EnsureSizeBreakdown(ctx, s.manifestDBPath)
+			if err != nil {
+				return nil, fmt.Errorf("backfill manifest size breakdown %q: %w", s.manifestDBPath, err)
+			}
+			if backfilled {
+				s.logger.Printf("[check] backfilled manifest size breakdown in %q%s",
+					s.manifestDBPath, formatManifestSizeSummarySuffix(bd))
+			}
+		}
 		return nil, nil
 	}
 	s.logger.Printf("[check] syncing manifest database %q for RES-VER=%s...", s.manifestDBPath, rv.ResourceVersion)
@@ -476,10 +490,25 @@ func (s *Service) syncManifestDBIfNeeded(ctx context.Context, rv *masterdb.Resou
 		return nil, fmt.Errorf("sync manifest db %q: %w", s.manifestDBPath, err)
 	}
 	if res != nil {
-		s.logger.Printf("[check] manifest database synced (res_ver=%s, created=%v, manifests=%d fetched/%d skipped, rows +%d / ~%d / -%d)",
-			res.ResourceVersion, res.Created, res.FetchedManifests, res.SkippedManifests, res.Added, res.Updated, res.Deleted)
+		s.logger.Printf("[check] manifest database synced (res_ver=%s, created=%v, manifests=%d fetched/%d skipped, rows +%d / ~%d / -%d%s)",
+			res.ResourceVersion, res.Created, res.FetchedManifests, res.SkippedManifests, res.Added, res.Updated, res.Deleted,
+			formatManifestSizeSummarySuffix(res.SizeBreakdown))
 	}
 	return res, nil
+}
+
+func formatManifestSizeSummarySuffix(bd *manifestdb.SizeBreakdown) string {
+	if bd == nil || len(bd.Summary) == 0 {
+		return ""
+	}
+	first, okFirst := manifestdb.FindSummary(bd.Summary, manifestdb.CategoryFirstTimeDownload)
+	full, okFull := manifestdb.FindSummary(bd.Summary, manifestdb.CategoryFullDownload)
+	if !okFirst && !okFull {
+		return ""
+	}
+	return fmt.Sprintf(", first_time=%s, full=%s",
+		manifestdb.FormatBinarySize(first.TotalBytes),
+		manifestdb.FormatBinarySize(full.TotalBytes))
 }
 
 func (s *Service) resolveAndDownload(ctx context.Context, rv *masterdb.ResourceVersionInfo, dstPath string) (*masterdb.MasterInfo, error) {

@@ -21,6 +21,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"kudapan_lokal/internal/manifestdb"
 	"kudapan_lokal/internal/mdbdiff"
 	"kudapan_lokal/internal/webhook"
 )
@@ -833,6 +834,11 @@ func TestFormatUptimeAndPingCommand(t *testing.T) {
 		AppVersion:      "1.35.3",
 		CheckInterval:   time.Hour,
 		ScheduleOffset:  60 * time.Second,
+		DownloadSizes: []manifestdb.DownloadSummary{
+			{Category: manifestdb.CategoryFirstTimeDownload, FileCount: 167795, TotalBytes: 15193491341},
+			{Category: manifestdb.CategoryFullDownload, FileCount: 187401, TotalBytes: 30850809757},
+			{Category: manifestdb.CategoryFullDownloadRemaining, FileCount: 19606, TotalBytes: 15657318416},
+		},
 	}, now)
 	nextCheck := time.Date(2026, 11, 29, 13, 1, 0, 0, time.UTC).Unix()
 	for _, want := range []string{
@@ -841,6 +847,10 @@ func TestFormatUptimeAndPingCommand(t *testing.T) {
 		"Resource Version: `10008999`",
 		"App Version: `1.35.3`",
 		"Next Check: <t:" + itoa(nextCheck) + ":R> (<t:" + itoa(nextCheck) + ":f>)",
+		"**Game Size (Windows)**",
+		"First-time Download: `14.15 GB` (167,795 files)",
+		"Full Download: `28.73 GB` (187,401 files)",
+		"Remaining After First-time: `14.58 GB` (19,606 files)",
 	} {
 		if !strings.Contains(full, want) {
 			t.Errorf("FormatPingMessage(full) missing %q;\ngot:\n%s", want, full)
@@ -851,7 +861,7 @@ func TestFormatUptimeAndPingCommand(t *testing.T) {
 	if !strings.Contains(minimal, "**Pong!**") || !strings.Contains(minimal, "Resource Version: `unknown`") {
 		t.Fatalf("unexpected minimal FormatPingMessage: %q", minimal)
 	}
-	if strings.Contains(minimal, "Uptime:") || strings.Contains(minimal, "App Version:") || strings.Contains(minimal, "Next Check:") {
+	if strings.Contains(minimal, "Uptime:") || strings.Contains(minimal, "App Version:") || strings.Contains(minimal, "Next Check:") || strings.Contains(minimal, "Game Size") {
 		t.Fatalf("minimal FormatPingMessage should omit optional lines:\n%s", minimal)
 	}
 
