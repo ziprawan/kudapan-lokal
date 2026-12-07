@@ -221,7 +221,7 @@ func TestWebhookEnvAndServerWiring(t *testing.T) {
 		return discordbot.BotStatus{
 			StartedAt:       startedAt,
 			ResourceVersion: "10008950",
-			AppVersion:      "1.35.3",
+			AppVersion:      "1.36.0",
 			CheckInterval:   time.Hour,
 			ScheduleOffset:  60 * time.Second,
 			DownloadSizes: []manifestdb.DownloadSummary{
@@ -254,7 +254,7 @@ func TestWebhookEnvAndServerWiring(t *testing.T) {
 		t.Fatalf("expected 1 telegram /ping reply, got %+v", tgRecorder.messages)
 	}
 	for _, want := range []string{
-		"<b>Pong!</b>", "1h 5m 30s", "10008950", "1.35.3", "2026-11-29 12:01:00 UTC",
+		"<b>Pong!</b>", "1h 5m 30s", "10008950", "1.36.0", "2026-11-29 12:01:00 UTC",
 		"<b>Game Size</b> (First-time / Full / All)",
 		"Windows: <code>14.15 GB</code> / <code>28.73 GB</code> / <code>33.30 GB</code>",
 		"Android: <code>13.62 GB</code> / <code>27.78 GB</code> / <code>32.36 GB</code>",
@@ -295,7 +295,7 @@ func TestWebhookEnvAndServerWiring(t *testing.T) {
 		t.Fatalf("POST /ping status=%d body=%s", pingRec.Code, pingRec.Body.String())
 	}
 	for _, want := range []string{
-		"**Pong!**", "1h 5m 30s", "10008950", "1.35.3", "Next Check:",
+		"**Pong!**", "1h 5m 30s", "10008950", "1.36.0", "Next Check:",
 		"**Game Size** (First-time / Full / All)",
 		"Windows: `14.15 GB` / `28.73 GB` / `33.30 GB`",
 		"Android: `13.62 GB` / `27.78 GB` / `32.36 GB`",
@@ -414,7 +414,7 @@ func TestNewStatusProvider(t *testing.T) {
 	}
 
 	// Empty LastResVer in state.json also falls back to savedata.Store ResVer.
-	if err := watcher.SaveStateAtomic(statePath, watcher.State{PendingOldResVer: "10008320"}); err != nil {
+	if err := watcher.SaveStateAtomic(statePath, watcher.State{PendingOldResVer: "10008810"}); err != nil {
 		t.Fatalf("SaveStateAtomic(empty) error = %v", err)
 	}
 	st2 := provider()

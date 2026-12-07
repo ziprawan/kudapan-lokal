@@ -99,7 +99,7 @@ func TestWatcherSeedDiffRetryAndSkip(t *testing.T) {
 	createWatcherTestDB(t, seedDB, false)
 	createWatcherTestDB(t, newDB, true)
 
-	fetcher := &fakeFetcher{resVer: "10008790", srcDB: newDB}
+	fetcher := &fakeFetcher{resVer: "10008820", srcDB: newDB}
 	notifier := &fakeNotifier{failOn: 2} // Fail on 2nd message first to verify atomic retry safety.
 
 	cfg := Config{
@@ -132,7 +132,7 @@ func TestWatcherSeedDiffRetryAndSkip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunOnce() retry error = %v", err)
 	}
-	if !res.Updated || res.OldResVer != savedata.DefaultResVer || res.NewResVer != "10008790" {
+	if !res.Updated || res.OldResVer != savedata.DefaultResVer || res.NewResVer != "10008820" {
 		t.Fatalf("unexpected CheckResult: %+v", res)
 	}
 	if len(res.SentMessages) != 2 {
@@ -223,7 +223,7 @@ func TestWatcherVerboseLoggingAndSchedule(t *testing.T) {
 	logger := log.New(&logBuf, "", 0)
 	now := time.Date(2026, 11, 21, 0, 0, 0, 0, time.UTC)
 
-	fetcher := &fakeFetcher{resVer: "10008790", srcDB: newDB}
+	fetcher := &fakeFetcher{resVer: "10008820", srcDB: newDB}
 	notifier := &fakeNotifier{}
 
 	svc, err := New(Config{
@@ -252,12 +252,12 @@ func TestWatcherVerboseLoggingAndSchedule(t *testing.T) {
 	for _, want := range []string{
 		"[check] starting update check",
 		"[check] seeded initial baseline",
-		"[check] server returned RES-VER=10008790",
-		"[check] resolving manifest chain for RES-VER=10008790",
+		"[check] server returned RES-VER=10008820",
+		"[check] resolving manifest chain for RES-VER=10008820",
 		"[check] diff complete: 2 table(s) changed, campaign_data (+1 / -0 / ~0)",
 		"[check]   table campaign_data: +1 / -0 / ~0",
-		"[check] updated RES-VER 10008320 -> 10008790",
-		"[check] RES-VER=10008790 matches local baseline; skipping manifest and database fetches",
+		"[check] updated RES-VER " + savedata.DefaultResVer + " -> 10008820",
+		"[check] RES-VER=10008820 matches local baseline; skipping manifest and database fetches",
 		"[check] no single_mode_scenario/champions_schedule changes; skipping notification",
 	} {
 		if !strings.Contains(logs, want) {
@@ -487,7 +487,7 @@ func TestWatcherThirdMessageForScenarioAndChampions(t *testing.T) {
 	addScheduleDiffTestTables(t, seedDB, false)
 	addScheduleDiffTestTables(t, newDB, true)
 
-	fetcher := &fakeFetcher{resVer: "10008800", srcDB: newDB}
+	fetcher := &fakeFetcher{resVer: "10008820", srcDB: newDB}
 	notifier := &fakeNotifier{}
 	cfg := Config{
 		StatePath:        filepath.Join(dir, "state.json"),
@@ -535,7 +535,7 @@ func TestWatcherSecondMessageIncludesAnnounceData(t *testing.T) {
 	addAnnounceDiffTestTables(t, seedDB, false, now)
 	addAnnounceDiffTestTables(t, newDB, true, now)
 
-	fetcher := &fakeFetcher{resVer: "10008810", srcDB: newDB}
+	fetcher := &fakeFetcher{resVer: "10008820", srcDB: newDB}
 	notifier := &fakeNotifier{}
 	cfg := Config{
 		StatePath:        filepath.Join(dir, "state.json"),
@@ -848,6 +848,13 @@ func TestWatcherAppVersionInitBumpAndUpdate(t *testing.T) {
 	}
 	if store.Data().AppVer != savedata.DefaultAppVer {
 		t.Fatalf("initial AppVer = %q, want %q", store.Data().AppVer, savedata.DefaultAppVer)
+	}
+	// Simulate an older persisted savedata.json so Run 1 verifies forward app_ver syncing during baseline init.
+	if err := store.Update(func(d *savedata.Data) error {
+		d.AppVer = "1.35.3"
+		return nil
+	}); err != nil {
+		t.Fatalf("store.Update() error = %v", err)
 	}
 
 	dbPath := filepath.Join(dir, "master.mdb")

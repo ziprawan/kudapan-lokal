@@ -140,7 +140,7 @@ func TestEncodeRequestAndDecodeResponse(t *testing.T) {
 	// Verify DecodeResponseMap with an encrypted response body.
 	respBytes, err := EncodePayloadMap(map[string]any{
 		"data_headers": map[string]any{"result_code": 1},
-		"data":         map[string]any{"resource_version": "10008320"},
+		"data":         map[string]any{"resource_version": "10008810"},
 	})
 	if err != nil {
 		t.Fatalf("EncodePayloadMap() error = %v", err)

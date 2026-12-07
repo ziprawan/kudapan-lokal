@@ -98,7 +98,7 @@ func TestClientCallAndHeadersEndToEnd(t *testing.T) {
 				"sid":         "next-sid-token",
 			},
 			"data": map[string]any{
-				"resource_version": "10008320",
+				"resource_version": "10008810",
 			},
 		})
 		if err != nil {
@@ -146,8 +146,8 @@ func TestClientCallAndHeadersEndToEnd(t *testing.T) {
 	if !ok {
 		t.Fatalf("resp[data] type = %T, want map[string]any", resp["data"])
 	}
-	if data["resource_version"] != "10008320" {
-		t.Errorf("resource_version = %v, want 10008320", data["resource_version"])
+	if data["resource_version"] != "10008810" {
+		t.Errorf("resource_version = %v, want 10008810", data["resource_version"])
 	}
 
 	var typed struct {
@@ -165,7 +165,7 @@ func TestClientCallAndHeadersEndToEnd(t *testing.T) {
 	}, &typed); err != nil {
 		t.Fatalf("CallInto() error = %v", err)
 	}
-	if typed.DataHeaders.ResultCode != 1 || typed.Data.ResourceVersion != "10008320" {
+	if typed.DataHeaders.ResultCode != 1 || typed.Data.ResourceVersion != "10008810" {
 		t.Errorf("unexpected typed response: %+v", typed)
 	}
 }

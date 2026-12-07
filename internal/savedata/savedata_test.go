@@ -46,7 +46,7 @@ func TestLoadOrInitCreatesDefaultsAndPersists(t *testing.T) {
 
 func TestLoadOrInitBackfillsMissingFields(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "savedata.json")
-	if err := os.WriteFile(path, []byte(`{"app_ver":"1.36.0","viewer_id":"123456"}`), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"app_ver":"1.37.0","viewer_id":"123456"}`), 0o600); err != nil {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
 
@@ -56,8 +56,8 @@ func TestLoadOrInitBackfillsMissingFields(t *testing.T) {
 	}
 
 	d := store.Data()
-	if d.AppVer != "1.36.0" {
-		t.Errorf("AppVer = %q, want 1.36.0", d.AppVer)
+	if d.AppVer != "1.37.0" {
+		t.Errorf("AppVer = %q, want 1.37.0", d.AppVer)
 	}
 	if d.ViewerID != "123456" {
 		t.Errorf("ViewerID = %q, want 123456", d.ViewerID)

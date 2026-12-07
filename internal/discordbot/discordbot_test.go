@@ -832,7 +832,7 @@ func TestFormatUptimeAndPingCommand(t *testing.T) {
 	full := FormatPingMessage(BotStatus{
 		StartedAt:       started,
 		ResourceVersion: "10008999",
-		AppVersion:      "1.35.3",
+		AppVersion:      "1.36.0",
 		CheckInterval:   time.Hour,
 		ScheduleOffset:  60 * time.Second,
 		DownloadSizes: []manifestdb.DownloadSummary{
@@ -852,7 +852,7 @@ func TestFormatUptimeAndPingCommand(t *testing.T) {
 		"**Pong!**",
 		"Uptime: `2h 34m 56s` (started <t:" + itoa(started.Unix()) + ":f>)",
 		"Resource Version: `10008999`",
-		"App Version: `1.35.3`",
+		"App Version: `1.36.0`",
 		"Next Check: <t:" + itoa(nextCheck) + ":R> (<t:" + itoa(nextCheck) + ":f>)",
 		"**Game Size** (First-time / Full / All)",
 		"Windows: `14.15 GB` / `28.73 GB` / `33.30 GB`",
@@ -890,7 +890,7 @@ func TestFormatUptimeAndPingCommand(t *testing.T) {
 		return BotStatus{
 			StartedAt:       started,
 			ResourceVersion: "10009000",
-			AppVersion:      "1.35.3",
+			AppVersion:      "1.36.0",
 			CheckInterval:   time.Hour,
 			ScheduleOffset:  90 * time.Second,
 		}
@@ -914,7 +914,7 @@ func TestFormatUptimeAndPingCommand(t *testing.T) {
 	if resp.Data == nil || resp.Data.Flags != 0 {
 		t.Fatalf("expected non-ephemeral /ping response, got %+v", resp.Data)
 	}
-	for _, want := range []string{"**Pong!**", "2h 34m 56s", "10009000", "1.35.3"} {
+	for _, want := range []string{"**Pong!**", "2h 34m 56s", "10009000", "1.36.0"} {
 		if !strings.Contains(resp.Data.Content, want) {
 			t.Errorf("/ping reply missing %q;\ngot:\n%s", want, resp.Data.Content)
 		}

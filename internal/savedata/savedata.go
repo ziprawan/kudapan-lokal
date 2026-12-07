@@ -17,9 +17,9 @@ const (
 	// DefaultFilePath is the default location for persisted client metadata.
 	DefaultFilePath = "savedata.json"
 	// DefaultAppVer is the default APP-VER HTTP header value.
-	DefaultAppVer = "1.35.3"
+	DefaultAppVer = "1.36.0"
 	// DefaultResVer is the default RES-VER HTTP header value.
-	DefaultResVer = "10008320"
+	DefaultResVer = "10008810"
 	// DefaultViewerID is the default unauthenticated ViewerID value.
 	DefaultViewerID = "0"
 )
