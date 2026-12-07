@@ -242,7 +242,7 @@ func (c *Client) SyncCommands(ctx context.Context) error {
 		},
 		{
 			Name:                     "notify-resource",
-			Description:              "Set the channel (and optional role) for game resource update notifications",
+			Description:              "Set the channel (and optional role) for game resource and app update notifications",
 			DefaultMemberPermissions: &adminPerm,
 			DMPermission:             &dmFalse,
 			Options:                  notifyOpts,

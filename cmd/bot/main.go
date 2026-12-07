@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"kudapan_lokal/internal/appver"
 	"kudapan_lokal/internal/discordbot"
 	"kudapan_lokal/internal/manifestdb"
 	"kudapan_lokal/internal/masterdb"
@@ -438,15 +439,27 @@ func main() {
 		logger.Fatalf("init manifestdb syncer: %v", err)
 	}
 
+	var appCheckerOpts []appver.Option
+	if *verbose {
+		appCheckerOpts = append(appCheckerOpts, appver.WithLogger(logger))
+	}
+	appChecker := appver.NewChecker(appCheckerOpts...)
+
 	svcOpts := []watcher.Option{
 		watcher.WithLogger(logger),
 		watcher.WithAlignmentOffset(resolvedScheduleOffset),
 		watcher.WithManifestSync(resolvedManifestDB, manifestSyncer),
+		watcher.WithAppVersionChecker(appChecker),
 	}
 	if dcStore != nil && dcSender != nil {
-		svcOpts = append(svcOpts, watcher.WithOnUpdate(func(cbCtx context.Context, _, _ string, diff *mdbdiff.DiffResult, _ time.Time) {
-			discordbot.BroadcastResourceUpdate(cbCtx, dcStore, dcSender, diff, logger)
-		}))
+		svcOpts = append(svcOpts,
+			watcher.WithOnUpdate(func(cbCtx context.Context, _, _ string, diff *mdbdiff.DiffResult, _ time.Time) {
+				discordbot.BroadcastResourceUpdate(cbCtx, dcStore, dcSender, diff, logger)
+			}),
+			watcher.WithOnAppUpdate(func(cbCtx context.Context, updates []appver.Update, _ time.Time) {
+				discordbot.BroadcastAppVersionUpdate(cbCtx, dcStore, dcSender, updates, logger)
+			}),
+		)
 	}
 
 	svc, err := watcher.New(watcher.Config{

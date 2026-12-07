@@ -13,11 +13,36 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"kudapan_lokal/internal/appver"
 	"kudapan_lokal/internal/manifestdb"
 	"kudapan_lokal/internal/masterdb"
 	"kudapan_lokal/internal/mdbdiff"
 	"kudapan_lokal/internal/savedata"
 )
+
+type fakeAppChecker struct {
+	res *appver.CheckAllResult
+}
+
+func (f *fakeAppChecker) CheckAll(context.Context) *appver.CheckAllResult {
+	return f.res
+}
+
+type failingResVerFetcher struct {
+	err error
+}
+
+func (f *failingResVerFetcher) CheckResourceVersion(context.Context) (*masterdb.ResourceVersionInfo, error) {
+	return nil, f.err
+}
+
+func (f *failingResVerFetcher) ResolveManifest(context.Context, *masterdb.ResourceVersionInfo) (*masterdb.MasterInfo, error) {
+	return nil, f.err
+}
+
+func (f *failingResVerFetcher) DownloadMasterInfo(context.Context, *masterdb.MasterInfo, string) error {
+	return f.err
+}
 
 type fakeFetcher struct {
 	resVer        string
@@ -813,4 +838,332 @@ func itoa(n int64) string {
 		n /= 10
 	}
 	return string(buf[i:])
+}
+
+func TestWatcherAppVersionInitBumpAndUpdate(t *testing.T) {
+	dir := t.TempDir()
+	store, err := savedata.LoadOrInit(filepath.Join(dir, "savedata.json"))
+	if err != nil {
+		t.Fatalf("LoadOrInit() error = %v", err)
+	}
+	if store.Data().AppVer != savedata.DefaultAppVer {
+		t.Fatalf("initial AppVer = %q, want %q", store.Data().AppVer, savedata.DefaultAppVer)
+	}
+
+	dbPath := filepath.Join(dir, "master.mdb")
+	createWatcherTestDB(t, dbPath, false)
+	statePath := filepath.Join(dir, "state.json")
+	if err := SaveStateAtomic(statePath, State{LastResVer: "10008810"}); err != nil {
+		t.Fatalf("SaveStateAtomic() error = %v", err)
+	}
+
+	fetcher := &fakeFetcher{resVer: "10008810", srcDB: dbPath}
+	notifier := &fakeNotifier{}
+	appChecker := &fakeAppChecker{
+		res: &appver.CheckAllResult{
+			Versions: map[string]appver.VersionInfo{
+				appver.PlatformWindows: {
+					Platform:      appver.PlatformWindows,
+					BuildID:       "26751711",
+					ManifestGID:   "804443684008825262",
+					UpdatedAt:     time.Unix(1796022261, 0).UTC(),
+					DownloadBytes: 227677872,
+					SizeBytes:     475906840,
+				},
+				appver.PlatformAndroid: {
+					Platform:     appver.PlatformAndroid,
+					Version:      "1.36.0",
+					UpdatedAt:    time.Unix(1795511878, 0).UTC(),
+					ReleaseNotes: "Minor bug fixed.",
+				},
+				appver.PlatformIOS: {
+					Platform:     appver.PlatformIOS,
+					Version:      "1.36.0",
+					UpdatedAt:    time.Unix(1796022174, 0).UTC(),
+					SizeBytes:    397268992,
+					ReleaseNotes: "Minor bug fixed.",
+				},
+			},
+		},
+	}
+
+	var callbackUpdates [][]appver.Update
+	svc, err := New(Config{
+		StatePath:    statePath,
+		MasterDBPath: dbPath,
+		Interval:     time.Hour,
+	}, store, fetcher, notifier,
+		WithAppVersionChecker(appChecker),
+		WithOnAppUpdate(func(_ context.Context, updates []appver.Update, _ time.Time) {
+			callbackUpdates = append(callbackUpdates, updates)
+		}),
+	)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	// Run 1: seeds all 3 platforms silently, bumps savedata.json app_ver to 1.36.0.
+	res1, err := svc.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce(1) error = %v", err)
+	}
+	if len(res1.SentMessages) != 0 || len(notifier.messages) != 0 || len(callbackUpdates) != 0 {
+		t.Fatalf("expected silent baseline init, got sent=%d msgs=%d cb=%d", len(res1.SentMessages), len(notifier.messages), len(callbackUpdates))
+	}
+	if res1.AppVersionCheck == nil || len(res1.AppVersionCheck.Initialized) != 3 || res1.AppVersionCheck.SavedAppVer != "1.36.0" {
+		t.Fatalf("unexpected AppVersionCheck on run 1: %+v", res1.AppVersionCheck)
+	}
+	if got := store.Data().AppVer; got != "1.36.0" {
+		t.Fatalf("savedata AppVer = %q, want 1.36.0", got)
+	}
+	st1, err := LoadState(statePath)
+	if err != nil {
+		t.Fatalf("LoadState() error = %v", err)
+	}
+	if st1.AppVersions[appver.PlatformWindows].BuildID != "26751711" ||
+		st1.AppVersions[appver.PlatformAndroid].Version != "1.36.0" ||
+		st1.AppVersions[appver.PlatformIOS].Version != "1.36.0" {
+		t.Fatalf("unexpected seeded AppVersions: %+v", st1.AppVersions)
+	}
+
+	// Run 2: unchanged versions produce no messages or callback.
+	res2, err := svc.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce(2) error = %v", err)
+	}
+	if len(res2.SentMessages) != 0 || len(notifier.messages) != 0 || len(callbackUpdates) != 0 {
+		t.Fatalf("expected no alerts on unchanged run, got sent=%d cb=%d", len(notifier.messages), len(callbackUpdates))
+	}
+
+	// Run 3: Windows and Android update simultaneously -> 1 combined Telegram msg + callback + savedata bump.
+	appChecker.res.Versions[appver.PlatformWindows] = appver.VersionInfo{
+		Platform:      appver.PlatformWindows,
+		BuildID:       "26800000",
+		ManifestGID:   "900000000000000000",
+		UpdatedAt:     time.Unix(1796500000, 0).UTC(),
+		DownloadBytes: 230000000,
+		SizeBytes:     480000000,
+	}
+	appChecker.res.Versions[appver.PlatformAndroid] = appver.VersionInfo{
+		Platform:     appver.PlatformAndroid,
+		Version:      "1.37.0",
+		UpdatedAt:    time.Unix(1796500000, 0).UTC(),
+		ReleaseNotes: "New features!",
+	}
+
+	res3, err := svc.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce(3) error = %v", err)
+	}
+	if len(res3.SentMessages) != 1 || len(notifier.messages) != 1 {
+		t.Fatalf("expected 1 combined app update message, got %d", len(notifier.messages))
+	}
+	msg := notifier.messages[0]
+	for _, want := range []string{"Windows (Steam)", "build 26751711", "build 26800000", "Android (Google Play)", "1.36.0", "1.37.0"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("app update message missing %q:\n%s", want, msg)
+		}
+	}
+	if len(callbackUpdates) != 1 || len(callbackUpdates[0]) != 2 {
+		t.Fatalf("expected 1 callback with 2 platform updates, got %+v", callbackUpdates)
+	}
+	if got := store.Data().AppVer; got != "1.37.0" {
+		t.Fatalf("savedata AppVer = %q, want 1.37.0", got)
+	}
+	st3, err := LoadState(statePath)
+	if err != nil {
+		t.Fatalf("LoadState() error = %v", err)
+	}
+	if st3.AppVersions[appver.PlatformWindows].BuildID != "26800000" || st3.AppVersions[appver.PlatformAndroid].Version != "1.37.0" {
+		t.Fatalf("unexpected updated AppVersions in state.json: %+v", st3.AppVersions)
+	}
+}
+
+func TestWatcherAppVersionStaleCacheAndRetrySafety(t *testing.T) {
+	dir := t.TempDir()
+	store, err := savedata.LoadOrInit(filepath.Join(dir, "savedata.json"))
+	if err != nil {
+		t.Fatalf("LoadOrInit() error = %v", err)
+	}
+	_ = store.Update(func(d *savedata.Data) error {
+		d.AppVer = "1.36.0"
+		return nil
+	})
+
+	dbPath := filepath.Join(dir, "master.mdb")
+	createWatcherTestDB(t, dbPath, false)
+	statePath := filepath.Join(dir, "state.json")
+	if err := SaveStateAtomic(statePath, State{
+		LastResVer: "10008810",
+		AppVersions: map[string]AppVersionState{
+			appver.PlatformWindows: {BuildID: "26751711", UpdatedAt: 1796022261},
+			appver.PlatformAndroid: {Version: "1.36.0", UpdatedAt: 1795511878},
+			appver.PlatformIOS:     {Version: "1.36.0", UpdatedAt: 1796022174},
+		},
+	}); err != nil {
+		t.Fatalf("SaveStateAtomic() error = %v", err)
+	}
+
+	fetcher := &fakeFetcher{resVer: "10008810", srcDB: dbPath}
+	notifier := &fakeNotifier{}
+	appChecker := &fakeAppChecker{
+		res: &appver.CheckAllResult{
+			Versions: map[string]appver.VersionInfo{
+				appver.PlatformWindows: {Platform: appver.PlatformWindows, BuildID: "26700000", UpdatedAt: time.Unix(1795000000, 0).UTC()},
+				appver.PlatformAndroid: {Platform: appver.PlatformAndroid, Version: "1.35.9", UpdatedAt: time.Unix(1795000000, 0).UTC()},
+				appver.PlatformIOS:     {Platform: appver.PlatformIOS, Version: "1.35.3", UpdatedAt: time.Unix(1795000000, 0).UTC()},
+			},
+		},
+	}
+
+	svc, err := New(Config{
+		StatePath:    statePath,
+		MasterDBPath: dbPath,
+		Interval:     time.Hour,
+	}, store, fetcher, notifier, WithAppVersionChecker(appChecker))
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	// Stale/older versions must be ignored without alerting or downgrading state/savedata.
+	if _, err := svc.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce(stale) error = %v", err)
+	}
+	if len(notifier.messages) != 0 {
+		t.Fatalf("expected 0 alerts on stale cache responses, got %d", len(notifier.messages))
+	}
+	if store.Data().AppVer != "1.36.0" {
+		t.Fatalf("savedata AppVer downgraded to %q", store.Data().AppVer)
+	}
+	stStale, _ := LoadState(statePath)
+	if stStale.AppVersions[appver.PlatformWindows].BuildID != "26751711" || stStale.AppVersions[appver.PlatformAndroid].Version != "1.36.0" {
+		t.Fatalf("state.json mutated on stale responses: %+v", stStale.AppVersions)
+	}
+
+	// Forward update with Telegram failure -> savedata bumps, but state.json stays at 1.36.0 for retry.
+	appChecker.res.Versions[appver.PlatformAndroid] = appver.VersionInfo{
+		Platform: appver.PlatformAndroid,
+		Version:  "1.37.0",
+	}
+	notifier.failOn = 1
+	if _, err := svc.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce(notify fail) should be non-fatal, got error = %v", err)
+	}
+	if store.Data().AppVer != "1.37.0" {
+		t.Fatalf("expected savedata AppVer bumped to 1.37.0 even on notify failure, got %q", store.Data().AppVer)
+	}
+	stAfterFail, _ := LoadState(statePath)
+	if stAfterFail.AppVersions[appver.PlatformAndroid].Version != "1.36.0" {
+		t.Fatalf("expected state.json Android version to remain 1.36.0 after notify failure, got %q", stAfterFail.AppVersions[appver.PlatformAndroid].Version)
+	}
+
+	// Retry succeeds and advances state.json to 1.37.0.
+	notifier.failOn = 0
+	if _, err := svc.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce(retry) error = %v", err)
+	}
+	if len(notifier.messages) != 1 || !strings.Contains(notifier.messages[0], "1.37.0") {
+		t.Fatalf("expected retry notification for 1.37.0, got %+v", notifier.messages)
+	}
+	stAfterRetry, _ := LoadState(statePath)
+	if stAfterRetry.AppVersions[appver.PlatformAndroid].Version != "1.37.0" {
+		t.Fatalf("expected state.json Android version 1.37.0 after retry, got %q", stAfterRetry.AppVersions[appver.PlatformAndroid].Version)
+	}
+}
+
+func TestWatcherAppVersionPreservedAcrossResVerUpdateAndAPIFailure(t *testing.T) {
+	dir := t.TempDir()
+	store, err := savedata.LoadOrInit(filepath.Join(dir, "savedata.json"))
+	if err != nil {
+		t.Fatalf("LoadOrInit() error = %v", err)
+	}
+
+	baseDB := filepath.Join(dir, "master.mdb")
+	newDB := filepath.Join(dir, "master_v2.mdb")
+	createWatcherTestDB(t, baseDB, false)
+	createWatcherTestDB(t, newDB, true)
+
+	statePath := filepath.Join(dir, "state.json")
+	if err := SaveStateAtomic(statePath, State{
+		LastResVer: "10008810",
+		AppVersions: map[string]AppVersionState{
+			appver.PlatformWindows: {BuildID: "26751711", UpdatedAt: 1796022261},
+			appver.PlatformAndroid: {Version: "1.36.0", UpdatedAt: 1795511878},
+		},
+	}); err != nil {
+		t.Fatalf("SaveStateAtomic() error = %v", err)
+	}
+
+	// 1. RES-VER updates while one store fails -> app_versions preserved and RES-VER check succeeds.
+	fetcher := &fakeFetcher{resVer: "10008820", srcDB: newDB}
+	notifier := &fakeNotifier{}
+	appChecker := &fakeAppChecker{
+		res: &appver.CheckAllResult{
+			Versions: map[string]appver.VersionInfo{
+				appver.PlatformWindows: {Platform: appver.PlatformWindows, BuildID: "26751711", UpdatedAt: time.Unix(1796022261, 0).UTC()},
+				appver.PlatformAndroid: {Platform: appver.PlatformAndroid, Version: "1.36.0", UpdatedAt: time.Unix(1795511878, 0).UTC()},
+			},
+			Errors: map[string]error{
+				appver.PlatformIOS: errors.New("itunes timeout"),
+			},
+		},
+	}
+
+	svc, err := New(Config{
+		StatePath:    statePath,
+		MasterDBPath: baseDB,
+		Interval:     time.Hour,
+	}, store, fetcher, notifier, WithAppVersionChecker(appChecker))
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	res, err := svc.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce(res-ver update with partial store error) error = %v", err)
+	}
+	if !res.Updated || res.NewResVer != "10008820" {
+		t.Fatalf("expected RES-VER update to 10008820, got %+v", res)
+	}
+	if res.AppVersionCheck == nil || res.AppVersionCheck.Errors[appver.PlatformIOS] == nil {
+		t.Fatalf("expected recorded iOS error, got %+v", res.AppVersionCheck)
+	}
+	stAfterResVer, err := LoadState(statePath)
+	if err != nil {
+		t.Fatalf("LoadState() error = %v", err)
+	}
+	if stAfterResVer.LastResVer != "10008820" ||
+		stAfterResVer.AppVersions[appver.PlatformWindows].BuildID != "26751711" ||
+		stAfterResVer.AppVersions[appver.PlatformAndroid].Version != "1.36.0" {
+		t.Fatalf("app_versions not preserved across RES-VER update: %+v", stAfterResVer)
+	}
+
+	// 2. Game API fails (maintenance / forced update) -> app check STILL ran first, bumped savedata, notified, and saved state.
+	appChecker.res = &appver.CheckAllResult{
+		Versions: map[string]appver.VersionInfo{
+			appver.PlatformAndroid: {Platform: appver.PlatformAndroid, Version: "1.38.0"},
+		},
+	}
+	notifier2 := &fakeNotifier{}
+	maintSvc, err := New(Config{
+		StatePath:    statePath,
+		MasterDBPath: baseDB,
+		Interval:     time.Hour,
+	}, store, &failingResVerFetcher{err: errors.New("result_code=205")}, notifier2, WithAppVersionChecker(appChecker))
+	if err != nil {
+		t.Fatalf("New(maint) error = %v", err)
+	}
+	if _, err := maintSvc.RunOnce(context.Background()); err == nil {
+		t.Fatal("expected error from failing CheckResourceVersion")
+	}
+	if store.Data().AppVer != "1.38.0" {
+		t.Fatalf("expected savedata AppVer bumped to 1.38.0 prior to API failure, got %q", store.Data().AppVer)
+	}
+	if len(notifier2.messages) != 1 || !strings.Contains(notifier2.messages[0], "1.38.0") {
+		t.Fatalf("expected app update alert even when game API failed, got %+v", notifier2.messages)
+	}
+	stAfterMaint, _ := LoadState(statePath)
+	if stAfterMaint.AppVersions[appver.PlatformAndroid].Version != "1.38.0" {
+		t.Fatalf("expected Android state persisted at 1.38.0, got %+v", stAfterMaint.AppVersions)
+	}
 }

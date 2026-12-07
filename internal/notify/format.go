@@ -3,13 +3,19 @@ package notify
 import (
 	"fmt"
 	"html"
+	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"kudapan_lokal/internal/appver"
 	"kudapan_lokal/internal/mdbdiff"
 )
 
-const utcTimeLayout = "2006-01-02 15:04:05 UTC"
+const (
+	utcTimeLayout      = "2006-01-02 15:04:05 UTC"
+	maxAppNotesRunes   = 500
+)
 
 // FormatSummaryMessage formats Message 1: resource version header plus non-zero
 // per-table add/del/change counts.
@@ -343,4 +349,97 @@ func pluralUnit(n int, unit string) string {
 		return fmt.Sprintf("1 %s", unit)
 	}
 	return fmt.Sprintf("%d %ss", n, unit)
+}
+
+// FormatAppVersionUpdateMessage formats a Telegram HTML notification for one or
+// more platform app version updates ordered canonically (Windows, Android, iOS).
+// Returns ("", false) when updates is empty.
+func FormatAppVersionUpdateMessage(updates []appver.Update) (string, bool) {
+	if len(updates) == 0 {
+		return "", false
+	}
+
+	sorted := append([]appver.Update(nil), updates...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		pi, pj := platformOrder(sorted[i].Platform), platformOrder(sorted[j].Platform)
+		if pi != pj {
+			return pi < pj
+		}
+		return sorted[i].Platform < sorted[j].Platform
+	})
+
+	var sb strings.Builder
+	sb.WriteString("<b>App Version Updated</b>")
+
+	for _, u := range sorted {
+		platform := u.Platform
+		if platform == "" {
+			platform = u.NewInfo.Platform
+		}
+		label := appver.StoreLabelForPlatform(platform)
+		oldDisp := appver.FormatDisplayIdentifier(platform, u.OldVersion)
+		newDisp := u.NewInfo.DisplayVersion()
+		if newDisp == "" {
+			newDisp = appver.FormatDisplayIdentifier(platform, u.NewInfo.Identifier())
+		}
+
+		if oldDisp != "" {
+			fmt.Fprintf(&sb, "\n\n<b>%s</b>: <code>%s</code> -> <code>%s</code>",
+				html.EscapeString(label),
+				html.EscapeString(oldDisp),
+				html.EscapeString(newDisp),
+			)
+		} else {
+			fmt.Fprintf(&sb, "\n\n<b>%s</b>: <code>%s</code>",
+				html.EscapeString(label),
+				html.EscapeString(newDisp),
+			)
+		}
+
+		if !u.NewInfo.UpdatedAt.IsZero() {
+			fmt.Fprintf(&sb, "\nUpdated: %s", u.NewInfo.UpdatedAt.UTC().Format(utcTimeLayout))
+		}
+
+		if sizeLine := formatAppSizeLine(u.NewInfo.DownloadBytes, u.NewInfo.SizeBytes); sizeLine != "" {
+			fmt.Fprintf(&sb, "\nSize: %s", sizeLine)
+		}
+
+		if notes := truncateRunes(strings.TrimSpace(u.NewInfo.ReleaseNotes), maxAppNotesRunes); notes != "" {
+			fmt.Fprintf(&sb, "\nNotes: %s", html.EscapeString(notes))
+		}
+	}
+
+	return sb.String(), true
+}
+
+func platformOrder(platform string) int {
+	for i, p := range appver.SupportedPlatforms {
+		if p == platform {
+			return i
+		}
+	}
+	return len(appver.SupportedPlatforms)
+}
+
+func formatAppSizeLine(downloadBytes, sizeBytes int64) string {
+	switch {
+	case downloadBytes > 0 && sizeBytes > 0:
+		return fmt.Sprintf("%s download / %s installed",
+			appver.FormatByteSize(downloadBytes),
+			appver.FormatByteSize(sizeBytes))
+	case sizeBytes > 0:
+		return appver.FormatByteSize(sizeBytes)
+	case downloadBytes > 0:
+		return fmt.Sprintf("%s download", appver.FormatByteSize(downloadBytes))
+	default:
+		return ""
+	}
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	return strings.TrimSpace(string(runes[:maxRunes])) + "..."
 }

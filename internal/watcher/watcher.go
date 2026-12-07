@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"kudapan_lokal/internal/appver"
 	"kudapan_lokal/internal/manifestdb"
 	"kudapan_lokal/internal/masterdb"
 	"kudapan_lokal/internal/mdbdiff"
@@ -44,6 +45,19 @@ type ManifestSyncer interface {
 	Sync(ctx context.Context, dbPath string, rv *masterdb.ResourceVersionInfo) (*manifestdb.SyncResult, error)
 }
 
+// AppVersionChecker abstracts appver.Checker for testing.
+type AppVersionChecker interface {
+	CheckAll(ctx context.Context) *appver.CheckAllResult
+}
+
+// AppVersionCheckResult describes the outcome of the per-platform app version check.
+type AppVersionCheckResult struct {
+	Initialized []string
+	Updates     []appver.Update
+	Errors      map[string]error
+	SavedAppVer string
+}
+
 // Config configures the hourly resource watcher.
 type Config struct {
 	StatePath        string
@@ -63,12 +77,17 @@ type CheckResult struct {
 	Updated             bool
 	Diff                *mdbdiff.DiffResult
 	ManifestSync        *manifestdb.SyncResult
+	AppVersionCheck     *AppVersionCheckResult
 	SentMessages        []string
 }
 
 // UpdateCallback is invoked after a master.mdb update is diffed and primary
 // notifications succeed, prior to promoting the new baseline.
 type UpdateCallback func(ctx context.Context, oldResVer, newResVer string, diff *mdbdiff.DiffResult, checkedAt time.Time)
+
+// AppUpdateCallback is invoked after one or more platform app updates are
+// detected and primary Telegram notification succeeds.
+type AppUpdateCallback func(ctx context.Context, updates []appver.Update, checkedAt time.Time)
 
 // Service coordinates periodic RES-VER checks, master.mdb diffing, and notifications.
 type Service struct {
@@ -77,6 +96,8 @@ type Service struct {
 	fetcher         MasterFetcher
 	notifier        notify.Notifier
 	onUpdate        UpdateCallback
+	onAppUpdate     AppUpdateCallback
+	appChecker      AppVersionChecker
 	manifestDBPath  string
 	manifestSyncer  ManifestSyncer
 	logger          *log.Logger
@@ -132,6 +153,26 @@ func WithManifestSync(dbPath string, syncer ManifestSyncer) Option {
 			}
 			s.manifestDBPath = dbPath
 			s.manifestSyncer = syncer
+		}
+	}
+}
+
+// WithAppVersionChecker enables periodic multi-platform app version checks
+// (Windows/Steam, Android/Google Play, iOS/App Store) during each watcher cycle.
+func WithAppVersionChecker(checker AppVersionChecker) Option {
+	return func(s *Service) {
+		if checker != nil {
+			s.appChecker = checker
+		}
+	}
+}
+
+// WithOnAppUpdate registers a callback invoked whenever one or more platforms
+// publish a new app version and primary notifications succeed.
+func WithOnAppUpdate(fn AppUpdateCallback) Option {
+	return func(s *Service) {
+		if fn != nil {
+			s.onAppUpdate = fn
 		}
 	}
 }
@@ -275,16 +316,40 @@ func (s *Service) LogCheckResult(res *CheckResult, elapsed time.Duration) {
 	if res == nil {
 		return
 	}
+	appSuffix := formatAppCheckSummarySuffix(res.AppVersionCheck)
 	switch {
 	case res.BaselineInitialized:
-		s.logger.Printf("[check] initialized baseline master.mdb at RES-VER=%s (no notification sent, took %s)",
-			res.NewResVer, elapsed)
+		s.logger.Printf("[check] initialized baseline master.mdb at RES-VER=%s (no notification sent%s, took %s)",
+			res.NewResVer, appSuffix, elapsed)
 	case res.Updated:
-		s.logger.Printf("[check] updated RES-VER %s -> %s (%d table(s) changed, sent %d message(s), took %s)",
-			displayVer(res.OldResVer), res.NewResVer, len(res.Diff.Tables), len(res.SentMessages), elapsed)
+		s.logger.Printf("[check] updated RES-VER %s -> %s (%d table(s) changed, sent %d message(s)%s, took %s)",
+			displayVer(res.OldResVer), res.NewResVer, len(res.Diff.Tables), len(res.SentMessages), appSuffix, elapsed)
 	default:
-		s.logger.Printf("[check] RES-VER=%s unchanged (took %s)", res.NewResVer, elapsed)
+		s.logger.Printf("[check] RES-VER=%s unchanged%s (took %s)", res.NewResVer, appSuffix, elapsed)
 	}
+}
+
+func formatAppCheckSummarySuffix(appRes *AppVersionCheckResult) string {
+	if appRes == nil {
+		return ""
+	}
+	var parts []string
+	if len(appRes.Updates) > 0 {
+		parts = append(parts, fmt.Sprintf("%d app update(s)", len(appRes.Updates)))
+	}
+	if len(appRes.Initialized) > 0 {
+		parts = append(parts, fmt.Sprintf("%d app baseline(s) initialized", len(appRes.Initialized)))
+	}
+	if appRes.SavedAppVer != "" {
+		parts = append(parts, fmt.Sprintf("savedata app_ver=%s", appRes.SavedAppVer))
+	}
+	if len(appRes.Errors) > 0 {
+		parts = append(parts, fmt.Sprintf("%d app check error(s)", len(appRes.Errors)))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return ", " + strings.Join(parts, ", ")
 }
 
 // RunOnce performs a single update check, diffing and notifying when a new RES-VER is found.
@@ -314,6 +379,8 @@ func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 			s.cfg.MasterDBPath, s.cfg.SeedMasterDBPath, displayVer(st.PendingOldResVer))
 	}
 
+	appRes, appSent := s.checkAppVersions(ctx, &st, checkedAt)
+
 	s.logger.Printf("[check] checking latest RES-VER...")
 	rv, err := s.fetcher.CheckResourceVersion(ctx)
 	if err != nil {
@@ -335,11 +402,13 @@ func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 				rv.ResourceVersion)
 		}
 		return &CheckResult{
-			CheckedAt:    checkedAt,
-			OldResVer:    st.LastResVer,
-			NewResVer:    rv.ResourceVersion,
-			Updated:      false,
-			ManifestSync: manifestRes,
+			CheckedAt:       checkedAt,
+			OldResVer:       st.LastResVer,
+			NewResVer:       rv.ResourceVersion,
+			Updated:         false,
+			ManifestSync:    manifestRes,
+			AppVersionCheck: appRes,
+			SentMessages:    appSent,
 		}, nil
 	}
 
@@ -348,7 +417,9 @@ func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 		if _, err := s.resolveAndDownload(ctx, rv, s.cfg.MasterDBPath); err != nil {
 			return nil, fmt.Errorf("download initial baseline master.mdb: %w", err)
 		}
-		if err := SaveStateAtomic(s.cfg.StatePath, State{LastResVer: rv.ResourceVersion}); err != nil {
+		st.LastResVer = rv.ResourceVersion
+		st.PendingOldResVer = ""
+		if err := SaveStateAtomic(s.cfg.StatePath, st); err != nil {
 			return nil, err
 		}
 		s.logger.Printf("[check] baseline saved to %q and state updated (%s = %s)",
@@ -362,6 +433,8 @@ func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 			NewResVer:           rv.ResourceVersion,
 			BaselineInitialized: true,
 			ManifestSync:        manifestRes,
+			AppVersionCheck:     appRes,
+			SentMessages:        appSent,
 		}, nil
 	}
 
@@ -405,7 +478,7 @@ func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 		return nil, err
 	}
 
-	var sent []string
+	sent := append([]string(nil), appSent...)
 	summaryMsg := notify.FormatSummaryMessage(oldResVer, info.ResourceVersion, diff)
 	s.logger.Printf("[check] sending summary notification (%d chars)...", len(summaryMsg))
 	if err := s.notifier.SendMessage(ctx, summaryMsg); err != nil {
@@ -443,21 +516,215 @@ func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 	if err := os.Rename(stagingPath, s.cfg.MasterDBPath); err != nil {
 		return nil, fmt.Errorf("promote new master.mdb to %q: %w", s.cfg.MasterDBPath, err)
 	}
-	if err := SaveStateAtomic(s.cfg.StatePath, State{LastResVer: info.ResourceVersion}); err != nil {
+	st.LastResVer = info.ResourceVersion
+	st.PendingOldResVer = ""
+	if err := SaveStateAtomic(s.cfg.StatePath, st); err != nil {
 		return nil, err
 	}
 	s.logger.Printf("[check] promoted %q -> %q and saved state (%s = %s)",
 		stagingPath, s.cfg.MasterDBPath, s.cfg.StatePath, info.ResourceVersion)
 
 	return &CheckResult{
-		CheckedAt:    checkedAt,
-		OldResVer:    oldResVer,
-		NewResVer:    info.ResourceVersion,
-		Updated:      true,
-		Diff:         diff,
-		ManifestSync: manifestRes,
-		SentMessages: sent,
+		CheckedAt:       checkedAt,
+		OldResVer:       oldResVer,
+		NewResVer:       info.ResourceVersion,
+		Updated:         true,
+		Diff:            diff,
+		ManifestSync:    manifestRes,
+		AppVersionCheck: appRes,
+		SentMessages:    sent,
 	}, nil
+}
+
+func (s *Service) checkAppVersions(ctx context.Context, st *State, checkedAt time.Time) (*AppVersionCheckResult, []string) {
+	if s.appChecker == nil {
+		return nil, nil
+	}
+
+	s.logger.Printf("[app-check] checking app versions across %s...", strings.Join(appver.SupportedPlatforms, ", "))
+	check := s.appChecker.CheckAll(ctx)
+	if check == nil {
+		return nil, nil
+	}
+
+	out := &AppVersionCheckResult{}
+	if len(check.Errors) > 0 {
+		out.Errors = make(map[string]error, len(check.Errors))
+		for _, platform := range appver.SupportedPlatforms {
+			if err, ok := check.Errors[platform]; ok && err != nil {
+				out.Errors[platform] = err
+				s.logger.Printf("[app-check] %s check failed: %v", platform, err)
+			}
+		}
+		for platform, err := range check.Errors {
+			if err == nil {
+				continue
+			}
+			if _, seen := out.Errors[platform]; !seen {
+				out.Errors[platform] = err
+				s.logger.Printf("[app-check] %s check failed: %v", platform, err)
+			}
+		}
+	}
+
+	// Auto-sync savedata.json app_ver forward from the highest Android/iOS semver.
+	var semverCandidates []string
+	if info, ok := check.Versions[appver.PlatformAndroid]; ok && strings.TrimSpace(info.Version) != "" {
+		semverCandidates = append(semverCandidates, info.Version)
+	}
+	if info, ok := check.Versions[appver.PlatformIOS]; ok && strings.TrimSpace(info.Version) != "" {
+		semverCandidates = append(semverCandidates, info.Version)
+	}
+	if highest := appver.HighestSemVer(semverCandidates...); highest != "" {
+		curAppVer := strings.TrimSpace(s.store.Data().AppVer)
+		cmp, ok := appver.CompareSemVer(highest, curAppVer)
+		if (ok && cmp > 0) || (!ok && curAppVer == "") {
+			if err := s.store.Update(func(d *savedata.Data) error {
+				d.AppVer = highest
+				return nil
+			}); err != nil {
+				s.logger.Printf("[app-check] failed to update savedata app_ver to %s: %v", highest, err)
+			} else {
+				out.SavedAppVer = highest
+				s.logger.Printf("[app-check] updated savedata app_ver: %s -> %s", displayVer(curAppVer), highest)
+			}
+		}
+	}
+
+	initStates := make(map[string]AppVersionState)
+	updatedStates := make(map[string]AppVersionState)
+	var updates []appver.Update
+
+	for _, platform := range appver.SupportedPlatforms {
+		info, ok := check.Versions[platform]
+		if !ok || info.Identifier() == "" {
+			continue
+		}
+		if info.Platform == "" {
+			info.Platform = platform
+		}
+
+		prev, existed := st.AppVersions[platform]
+		prevID := appStateIdentifier(platform, prev)
+		nextState := appVersionStateFromInfo(info)
+
+		if !existed || prevID == "" {
+			initStates[platform] = nextState
+			out.Initialized = append(out.Initialized, platform)
+			s.logger.Printf("[app-check] initialized %s baseline at %s", platform, info.DisplayVersion())
+			continue
+		}
+
+		if platform == appver.PlatformWindows {
+			if info.BuildID == prev.BuildID {
+				continue
+			}
+			if prev.UpdatedAt > 0 && !info.UpdatedAt.IsZero() && info.UpdatedAt.Unix() < prev.UpdatedAt {
+				s.logger.Printf("[app-check] ignoring older Windows build %s (updated %d < stored %d)",
+					info.BuildID, info.UpdatedAt.Unix(), prev.UpdatedAt)
+				continue
+			}
+			updates = append(updates, appver.Update{
+				Platform:   platform,
+				OldVersion: prev.BuildID,
+				NewInfo:    info,
+			})
+			updatedStates[platform] = nextState
+			continue
+		}
+
+		if info.Version == prev.Version {
+			continue
+		}
+		if cmp, valid := appver.CompareSemVer(info.Version, prev.Version); valid {
+			if cmp < 0 {
+				s.logger.Printf("[app-check] ignoring older %s version %s < stored %s",
+					platform, info.Version, prev.Version)
+				continue
+			}
+			if cmp == 0 {
+				continue
+			}
+		}
+		updates = append(updates, appver.Update{
+			Platform:   platform,
+			OldVersion: prev.Version,
+			NewInfo:    info,
+		})
+		updatedStates[platform] = nextState
+	}
+
+	if len(initStates) > 0 {
+		if st.AppVersions == nil {
+			st.AppVersions = make(map[string]AppVersionState, len(initStates))
+		}
+		for platform, next := range initStates {
+			st.AppVersions[platform] = next
+		}
+	}
+
+	var sent []string
+	if len(updates) > 0 {
+		msg, ok := notify.FormatAppVersionUpdateMessage(updates)
+		if ok {
+			s.logger.Printf("[app-check] sending app update notification for %d platform(s) (%d chars)...",
+				len(updates), len(msg))
+			if err := s.notifier.SendMessage(ctx, msg); err != nil {
+				s.logger.Printf("[app-check] failed to send app update notification: %v", err)
+				if len(initStates) > 0 {
+					if saveErr := SaveStateAtomic(s.cfg.StatePath, *st); saveErr != nil {
+						s.logger.Printf("[app-check] failed to save initialized app baselines: %v", saveErr)
+					}
+				}
+				return out, nil
+			}
+			sent = append(sent, msg)
+		}
+
+		out.Updates = updates
+		if s.onAppUpdate != nil {
+			s.onAppUpdate(ctx, updates, checkedAt)
+		}
+
+		if st.AppVersions == nil {
+			st.AppVersions = make(map[string]AppVersionState, len(updatedStates))
+		}
+		for platform, next := range updatedStates {
+			st.AppVersions[platform] = next
+		}
+		if err := SaveStateAtomic(s.cfg.StatePath, *st); err != nil {
+			s.logger.Printf("[app-check] failed to persist updated app versions: %v", err)
+		}
+		return out, sent
+	}
+
+	if len(initStates) > 0 {
+		if err := SaveStateAtomic(s.cfg.StatePath, *st); err != nil {
+			s.logger.Printf("[app-check] failed to persist initialized app baselines: %v", err)
+		}
+	}
+
+	return out, nil
+}
+
+func appVersionStateFromInfo(info appver.VersionInfo) AppVersionState {
+	var updatedUnix int64
+	if !info.UpdatedAt.IsZero() {
+		updatedUnix = info.UpdatedAt.UTC().Unix()
+	}
+	return AppVersionState{
+		Version:     strings.TrimSpace(info.Version),
+		BuildID:     strings.TrimSpace(info.BuildID),
+		ManifestGID: strings.TrimSpace(info.ManifestGID),
+		UpdatedAt:   updatedUnix,
+	}
+}
+
+func appStateIdentifier(platform string, st AppVersionState) string {
+	if platform == appver.PlatformWindows {
+		return strings.TrimSpace(st.BuildID)
+	}
+	return strings.TrimSpace(st.Version)
 }
 
 type manifestSizeBackfiller interface {

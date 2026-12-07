@@ -13,11 +13,20 @@ import (
 // DefaultStatePath is the default path for persisting the last notified RES-VER.
 const DefaultStatePath = "data/state.json"
 
+// AppVersionState tracks the last observed/notified client version for a single platform.
+type AppVersionState struct {
+	Version     string `json:"version,omitempty"`
+	BuildID     string `json:"build_id,omitempty"`
+	ManifestGID string `json:"manifest_gid,omitempty"`
+	UpdatedAt   int64  `json:"updated_at,omitempty"`
+}
+
 // State tracks the last resource version whose master.mdb diff was processed
-// and notified, separate from savedata.json.
+// and notified, plus per-platform app version baselines, separate from savedata.json.
 type State struct {
-	LastResVer       string `json:"last_res_ver"`
-	PendingOldResVer string `json:"pending_old_res_ver,omitempty"`
+	LastResVer       string                     `json:"last_res_ver"`
+	PendingOldResVer string                     `json:"pending_old_res_ver,omitempty"`
+	AppVersions      map[string]AppVersionState `json:"app_versions,omitempty"`
 }
 
 // LoadState reads State from path, returning an empty State if the file does not exist.

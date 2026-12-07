@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"kudapan_lokal/internal/appver"
 	"kudapan_lokal/internal/mdbdiff"
 )
 
@@ -494,5 +495,74 @@ func TestFormatCampaignCustomText(t *testing.T) {
 	}
 	if strings.Contains(msg, "Should not render 188 desc") || strings.Contains(msg, "Ignored cat 188 fallback") {
 		t.Errorf("Telegram campaign message must not render category 188 descriptions:\n%s", msg)
+	}
+}
+
+func TestFormatAppVersionUpdateMessage(t *testing.T) {
+	if msg, ok := FormatAppVersionUpdateMessage(nil); ok || msg != "" {
+		t.Fatalf("expected empty updates -> (\"\", false), got (%q, %v)", msg, ok)
+	}
+
+	longNotes := strings.Repeat("a", 520)
+	updates := []appver.Update{
+		{
+			Platform:   appver.PlatformIOS,
+			OldVersion: "1.36.0",
+			NewInfo: appver.VersionInfo{
+				Platform:     appver.PlatformIOS,
+				Version:      "1.37.0",
+				UpdatedAt:    time.Date(2026, 12, 8, 7, 2, 54, 0, time.UTC),
+				SizeBytes:    397268992,
+				ReleaseNotes: longNotes,
+			},
+		},
+		{
+			Platform:   appver.PlatformWindows,
+			OldVersion: "26751711",
+			NewInfo: appver.VersionInfo{
+				Platform:      appver.PlatformWindows,
+				BuildID:       "26800123",
+				UpdatedAt:     time.Date(2026, 12, 8, 7, 4, 21, 0, time.UTC),
+				DownloadBytes: 227677872,
+				SizeBytes:     475906840,
+			},
+		},
+		{
+			Platform:   appver.PlatformAndroid,
+			OldVersion: "1.36.0",
+			NewInfo: appver.VersionInfo{
+				Platform:     appver.PlatformAndroid,
+				Version:      "1.37.0",
+				UpdatedAt:    time.Date(2026, 12, 8, 7, 0, 0, 0, time.UTC),
+				ReleaseNotes: "Minor bug fixed & <perf>!",
+			},
+		},
+	}
+
+	msg, ok := FormatAppVersionUpdateMessage(updates)
+	if !ok {
+		t.Fatal("expected ok=true for non-empty app version updates")
+	}
+
+	wantOrder := []string{
+		"<b>App Version Updated</b>",
+		"<b>Windows (Steam)</b>: <code>build 26751711</code> -> <code>build 26800123</code>",
+		"Updated: 2026-12-08 07:04:21 UTC",
+		"Size: 217.13 MB download / 453.86 MB installed",
+		"<b>Android (Google Play)</b>: <code>1.36.0</code> -> <code>1.37.0</code>",
+		"Updated: 2026-12-08 07:00:00 UTC",
+		"Notes: Minor bug fixed &amp; &lt;perf&gt;!",
+		"<b>iOS (App Store)</b>: <code>1.36.0</code> -> <code>1.37.0</code>",
+		"Updated: 2026-12-08 07:02:54 UTC",
+		"Size: 378.87 MB",
+		"Notes: " + strings.Repeat("a", 500) + "...",
+	}
+	lastIdx := -1
+	for _, want := range wantOrder {
+		idx := strings.Index(msg, want)
+		if idx <= lastIdx {
+			t.Fatalf("token %q missing or out of order (idx=%d, lastIdx=%d):\n%s", want, idx, lastIdx, msg)
+		}
+		lastIdx = idx
 	}
 }

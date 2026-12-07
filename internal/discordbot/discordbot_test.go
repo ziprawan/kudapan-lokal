@@ -21,6 +21,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"kudapan_lokal/internal/appver"
 	"kudapan_lokal/internal/manifestdb"
 	"kudapan_lokal/internal/mdbdiff"
 	"kudapan_lokal/internal/webhook"
@@ -985,5 +986,106 @@ func TestSchedulerAlignmentOffset(t *testing.T) {
 		}, store, sender, WithAlignmentOffset(bad)); err == nil {
 			t.Fatalf("NewScheduler(WithAlignmentOffset(%s)) expected error, got nil", bad)
 		}
+	}
+}
+
+func TestFormatAppVersionUpdateMessage(t *testing.T) {
+	if msg, ok := FormatAppVersionUpdateMessage(nil, "role-1"); ok || msg != "" {
+		t.Fatalf("expected empty updates -> (\"\", false), got (%q, %v)", msg, ok)
+	}
+
+	updates := []appver.Update{
+		{
+			Platform:   appver.PlatformIOS,
+			OldVersion: "1.36.0",
+			NewInfo: appver.VersionInfo{
+				Platform:     appver.PlatformIOS,
+				Version:      "1.37.0",
+				UpdatedAt:    time.Unix(1796022174, 0).UTC(),
+				SizeBytes:    397268992,
+				ReleaseNotes: "Line 1\nLine 2",
+			},
+		},
+		{
+			Platform:   appver.PlatformWindows,
+			OldVersion: "26751711",
+			NewInfo: appver.VersionInfo{
+				Platform:      appver.PlatformWindows,
+				BuildID:       "26800123",
+				UpdatedAt:     time.Unix(1796022261, 0).UTC(),
+				DownloadBytes: 227677872,
+				SizeBytes:     475906840,
+			},
+		},
+		{
+			Platform:   appver.PlatformAndroid,
+			OldVersion: "1.36.0",
+			NewInfo: appver.VersionInfo{
+				Platform:     appver.PlatformAndroid,
+				Version:      "1.37.0",
+				UpdatedAt:    time.Unix(1795511878, 0).UTC(),
+				ReleaseNotes: "Minor bug fixed.",
+			},
+		},
+	}
+
+	msg, ok := FormatAppVersionUpdateMessage(updates, "role-42")
+	if !ok {
+		t.Fatal("expected ok=true for non-empty app version updates")
+	}
+
+	wantOrder := []string{
+		"<@&role-42>\n# App Version Update Detected!",
+		"## Windows (Steam)\n`build 26751711` -> `build 26800123`",
+		"-# Updated <t:1796022261:f> (<t:1796022261:R>)",
+		"-# Size: 217.13 MB download / 453.86 MB installed",
+		"## Android (Google Play)\n`1.36.0` -> `1.37.0`",
+		"-# Updated <t:1795511878:f> (<t:1795511878:R>)",
+		"> Minor bug fixed.",
+		"## iOS (App Store)\n`1.36.0` -> `1.37.0`",
+		"-# Updated <t:1796022174:f> (<t:1796022174:R>)",
+		"-# Size: 378.87 MB",
+		"> Line 1\n> Line 2",
+	}
+	lastIdx := -1
+	for _, want := range wantOrder {
+		idx := strings.Index(msg, want)
+		if idx <= lastIdx {
+			t.Fatalf("token %q missing or out of order (idx=%d, lastIdx=%d):\n%s", want, idx, lastIdx, msg)
+		}
+		lastIdx = idx
+	}
+}
+
+func TestBroadcastAppVersionUpdate(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenStore(filepath.Join(dir, "discord.db"))
+	if err != nil {
+		t.Fatalf("OpenStore() error = %v", err)
+	}
+	defer store.Close()
+
+	_, _ = store.UpsertResourceGuild(context.Background(), "g1", "c1", "r1")
+	_, _ = store.UpsertResourceGuild(context.Background(), "g2", "c2", "")
+
+	updates := []appver.Update{
+		{
+			Platform:   appver.PlatformAndroid,
+			OldVersion: "1.36.0",
+			NewInfo: appver.VersionInfo{
+				Platform: appver.PlatformAndroid,
+				Version:  "1.37.0",
+			},
+		},
+	}
+
+	// Fail first guild delivery and verify second guild still receives notification.
+	sender := &fakeSender{failOn: 1}
+	sent := BroadcastAppVersionUpdate(context.Background(), store, sender, updates, log.New(io.Discard, "", 0))
+	if sent != 1 || len(sender.messages) != 1 || sender.messages[0].channelID != "c2" {
+		t.Fatalf("BroadcastAppVersionUpdate fault isolation unexpected: sent=%d msgs=%+v", sent, sender.messages)
+	}
+	if !strings.Contains(sender.messages[0].content, "# App Version Update Detected!") {
+		t.Errorf("unexpected broadcast content:\n%s", sender.messages[0].content)
 	}
 }
