@@ -835,9 +835,15 @@ func TestFormatUptimeAndPingCommand(t *testing.T) {
 		CheckInterval:   time.Hour,
 		ScheduleOffset:  60 * time.Second,
 		DownloadSizes: []manifestdb.DownloadSummary{
-			{Category: manifestdb.CategoryFirstTimeDownload, FileCount: 167795, TotalBytes: 15193491341},
-			{Category: manifestdb.CategoryFullDownload, FileCount: 187401, TotalBytes: 30850809757},
-			{Category: manifestdb.CategoryFullDownloadRemaining, FileCount: 19606, TotalBytes: 15657318416},
+			{Platform: manifestdb.PlatformWindows, Category: manifestdb.CategoryFirstTimeDownload, FileCount: 167795, TotalBytes: 15193433369},
+			{Platform: manifestdb.PlatformWindows, Category: manifestdb.CategoryFullDownload, FileCount: 187401, TotalBytes: 30850810232},
+			{Platform: manifestdb.PlatformWindows, Category: manifestdb.CategoryAllEntries, FileCount: 191029, TotalBytes: 35755399620},
+			{Platform: manifestdb.PlatformAndroid, Category: manifestdb.CategoryFirstTimeDownload, FileCount: 167787, TotalBytes: 14624363520},
+			{Platform: manifestdb.PlatformAndroid, Category: manifestdb.CategoryFullDownload, FileCount: 187390, TotalBytes: 29828547584},
+			{Platform: manifestdb.PlatformAndroid, Category: manifestdb.CategoryAllEntries, FileCount: 191017, TotalBytes: 34746286080},
+			{Platform: manifestdb.PlatformIOS, Category: manifestdb.CategoryFirstTimeDownload, FileCount: 167787, TotalBytes: 15096809472},
+			{Platform: manifestdb.PlatformIOS, Category: manifestdb.CategoryFullDownload, FileCount: 187390, TotalBytes: 30580167680},
+			{Platform: manifestdb.PlatformIOS, Category: manifestdb.CategoryAllEntries, FileCount: 191017, TotalBytes: 35540852736},
 		},
 	}, now)
 	nextCheck := time.Date(2026, 11, 29, 13, 1, 0, 0, time.UTC).Unix()
@@ -847,9 +853,10 @@ func TestFormatUptimeAndPingCommand(t *testing.T) {
 		"Resource Version: `10008999`",
 		"App Version: `1.35.3`",
 		"Next Check: <t:" + itoa(nextCheck) + ":R> (<t:" + itoa(nextCheck) + ":f>)",
-		"**Game Size (Windows)**",
-		"First-time Download: `14.15 GB` (167,795 files)",
-		"Full Download: `28.73 GB` (187,401 files)",
+		"**Game Size** (First-time / Full / All)",
+		"Windows: `14.15 GB` / `28.73 GB` / `33.30 GB`",
+		"Android: `13.62 GB` / `27.78 GB` / `32.36 GB`",
+		"iOS: `14.06 GB` / `28.48 GB` / `33.10 GB`",
 	} {
 		if !strings.Contains(full, want) {
 			t.Errorf("FormatPingMessage(full) missing %q;\ngot:\n%s", want, full)

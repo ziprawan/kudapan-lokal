@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"kudapan_lokal/internal/manifestdb"
@@ -501,14 +502,27 @@ func formatManifestSizeSummarySuffix(bd *manifestdb.SizeBreakdown) string {
 	if bd == nil || len(bd.Summary) == 0 {
 		return ""
 	}
-	first, okFirst := manifestdb.FindSummary(bd.Summary, manifestdb.CategoryFirstTimeDownload)
-	full, okFull := manifestdb.FindSummary(bd.Summary, manifestdb.CategoryFullDownload)
-	if !okFirst && !okFull {
+	var parts []string
+	for _, platform := range manifestdb.SupportedPlatforms {
+		first, okFirst := manifestdb.FindSummaryForPlatform(bd.Summary, platform, manifestdb.CategoryFirstTimeDownload)
+		full, okFull := manifestdb.FindSummaryForPlatform(bd.Summary, platform, manifestdb.CategoryFullDownload)
+		all, okAll := manifestdb.FindSummaryForPlatform(bd.Summary, platform, manifestdb.CategoryAllEntries)
+		if !okFirst && !okFull && !okAll {
+			continue
+		}
+		fmtOpt := func(ds manifestdb.DownloadSummary, ok bool) string {
+			if !ok {
+				return "-"
+			}
+			return manifestdb.FormatBinarySize(ds.TotalBytes)
+		}
+		parts = append(parts, fmt.Sprintf("%s=%s/%s/%s",
+			platform, fmtOpt(first, okFirst), fmtOpt(full, okFull), fmtOpt(all, okAll)))
+	}
+	if len(parts) == 0 {
 		return ""
 	}
-	return fmt.Sprintf(", first_time=%s, full=%s",
-		manifestdb.FormatBinarySize(first.TotalBytes),
-		manifestdb.FormatBinarySize(full.TotalBytes))
+	return ", " + strings.Join(parts, ", ")
 }
 
 func (s *Service) resolveAndDownload(ctx context.Context, rv *masterdb.ResourceVersionInfo, dstPath string) (*masterdb.MasterInfo, error) {

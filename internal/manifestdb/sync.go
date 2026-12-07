@@ -18,12 +18,12 @@ import (
 
 const (
 	defaultConcurrency = 6
-	insertBatchSize    = 500
+	insertBatchSize    = 400
 )
 
 // ManifestSource abstracts CDN manifest retrieval (satisfied by *masterdb.Receiver).
 type ManifestSource interface {
-	FetchWindowsManifest(ctx context.Context, rv *masterdb.ResourceVersionInfo) ([]masterdb.ManifestEntry, error)
+	FetchPlatformManifests(ctx context.Context, rv *masterdb.ResourceVersionInfo, platforms []string) (map[string][]masterdb.ManifestEntry, error)
 	FetchSubManifest(ctx context.Context, cdnBase, hashName string) ([]masterdb.ManifestEntry, error)
 }
 
@@ -31,6 +31,7 @@ type ManifestSource interface {
 type SyncResult struct {
 	ResourceVersion  string
 	Created          bool
+	Migrated         bool
 	FetchedManifests int
 	SkippedManifests int
 	Added            int
@@ -67,7 +68,7 @@ func WithClock(now func() time.Time) SyncOption {
 	}
 }
 
-// Syncer coordinates incremental synchronization of the SQLite manifest database.
+// Syncer coordinates incremental synchronization of the multi-platform SQLite manifest database.
 type Syncer struct {
 	src         ManifestSource
 	concurrency int
@@ -93,19 +94,20 @@ func NewSyncer(src ManifestSource, opts ...SyncOption) (*Syncer, error) {
 	return s, nil
 }
 
-// NeedsSync reports whether dbPath does not exist or is out of date for resVer.
+// NeedsSync reports whether dbPath does not exist, uses an older schema version,
+// or is out of date for resVer.
 func (s *Syncer) NeedsSync(dbPath, resVer string) (bool, error) {
 	return NeedsSync(dbPath, resVer)
 }
 
 // EnsureSizeBreakdown locally backfills manifest_type_sizes and
-// download_size_summary on an existing manifest.db if they are missing or empty.
+// download_size_summary on an existing v2 manifest.db if they are missing or empty.
 func (s *Syncer) EnsureSizeBreakdown(ctx context.Context, dbPath string) (bool, *SizeBreakdown, error) {
 	return EnsureSizeBreakdown(ctx, dbPath)
 }
 
 // Sync creates or incrementally updates the manifest SQLite database at dbPath
-// to match the Windows manifest tree for rv.
+// to match the Windows, Android, and iOS manifest trees for rv.
 func Sync(
 	ctx context.Context,
 	dbPath string,
@@ -120,12 +122,12 @@ func Sync(
 	return syncer.Sync(ctx, dbPath, rv)
 }
 
-type fetchedManifest struct {
-	checkpoint Checkpoint
-	entries    []masterdb.ManifestEntry
+type fetchTarget struct {
+	hashName     string
+	manifestType string
 }
 
-// Sync creates or incrementally updates dbPath to match rv's Windows manifests.
+// Sync creates or incrementally updates dbPath to match rv's Windows, Android, and iOS manifests.
 func (s *Syncer) Sync(ctx context.Context, dbPath string, rv *masterdb.ResourceVersionInfo) (*SyncResult, error) {
 	if rv == nil || strings.TrimSpace(rv.ResourceVersion) == "" {
 		return nil, errors.New("resource version info cannot be nil or empty")
@@ -139,85 +141,117 @@ func (s *Syncer) Sync(ctx context.Context, dbPath string, rv *masterdb.ResourceV
 		return nil, fmt.Errorf("stat manifest db %q: %w", dbPath, statErr)
 	}
 
-	// Fetch the Windows manifest before creating/opening the DB so early network
-	// failures do not create an empty database file on disk.
-	winEntries, err := s.src.FetchWindowsManifest(ctx, rv)
+	// Fetch the root -> platform manifests before touching/creating the DB so
+	// early network failures never create or modify the database file on disk.
+	platformManifests, err := s.src.FetchPlatformManifests(ctx, rv, SupportedPlatforms)
 	if err != nil {
-		return nil, fmt.Errorf("fetch Windows manifest: %w", err)
+		return nil, fmt.Errorf("fetch platform manifests: %w", err)
 	}
 
 	var (
-		store          *Store
 		prevResVer     string
-		oldCheckpoints map[string]Checkpoint
+		migrating      bool
+		oldCheckpoints map[CheckpointKey]Checkpoint
 	)
 	if !created {
-		store, err = Open(dbPath)
-		if err != nil {
-			return nil, err
+		schemaVer, storedVer, cps, readErr := readExistingSyncState(ctx, dbPath)
+		if readErr != nil {
+			return nil, readErr
 		}
-		defer store.Close()
-
-		prevResVer, err = store.ResourceVersion(ctx)
-		if err != nil {
-			return nil, err
-		}
-		oldCheckpoints, err = store.ListCheckpoints(ctx)
-		if err != nil {
-			return nil, err
+		if schemaVer != currentSchemaVersion {
+			migrating = true
+			oldCheckpoints = make(map[CheckpointKey]Checkpoint)
+		} else {
+			prevResVer = storedVer
+			oldCheckpoints = cps
 		}
 	} else {
-		oldCheckpoints = make(map[string]Checkpoint)
+		oldCheckpoints = make(map[CheckpointKey]Checkpoint)
 	}
 
-	// Build deduplicated target checkpoints and determine which categories changed.
-	newCheckpoints := make(map[string]Checkpoint, len(winEntries))
-	var toFetch []Checkpoint
-	skipped := 0
-	for _, e := range winEntries {
-		cp := Checkpoint{
-			ManifestType: e.Name,
-			Length:       e.Length,
-			Checksum:     e.Checksum,
+	// Build deduplicated target checkpoints across all supported platforms.
+	newCheckpoints := make(map[CheckpointKey]Checkpoint)
+	for _, platform := range SupportedPlatforms {
+		entries := platformManifests[platform]
+		for _, e := range entries {
+			key := CheckpointKey{Platform: platform, ManifestType: e.Name}
+			newCheckpoints[key] = Checkpoint{
+				Platform:     platform,
+				ManifestType: e.Name,
+				Length:       e.Length,
+				Checksum:     e.Checksum,
+			}
 		}
-		newCheckpoints[e.Name] = cp
 	}
 
-	catNames := make([]string, 0, len(newCheckpoints))
-	for name := range newCheckpoints {
-		catNames = append(catNames, name)
+	sortedNewKeys := make([]CheckpointKey, 0, len(newCheckpoints))
+	for k := range newCheckpoints {
+		sortedNewKeys = append(sortedNewKeys, k)
 	}
-	sort.Strings(catNames)
+	sort.Slice(sortedNewKeys, func(i, j int) bool {
+		pi, pj := platformOrderIndex(sortedNewKeys[i].Platform), platformOrderIndex(sortedNewKeys[j].Platform)
+		if pi != pj {
+			return pi < pj
+		}
+		return sortedNewKeys[i].ManifestType < sortedNewKeys[j].ManifestType
+	})
 
-	for _, name := range catNames {
-		cp := newCheckpoints[name]
-		if prevResVer != "" {
-			if old, ok := oldCheckpoints[name]; ok && old.Length == cp.Length && old.Checksum == cp.Checksum {
+	var (
+		changedCPs    []Checkpoint
+		uniqueTargets []fetchTarget
+		seenHashes    = make(map[string]struct{})
+		skipped       int
+	)
+	for _, k := range sortedNewKeys {
+		cp := newCheckpoints[k]
+		if !migrating && prevResVer != "" {
+			if old, ok := oldCheckpoints[k]; ok && old.Length == cp.Length && old.Checksum == cp.Checksum {
 				skipped++
 				continue
 			}
 		}
-		toFetch = append(toFetch, cp)
+		changedCPs = append(changedCPs, cp)
+		hashName := masterdb.CalHName(cp.Checksum, cp.Length, cp.ManifestType)
+		if _, dup := seenHashes[hashName]; !dup {
+			seenHashes[hashName] = struct{}{}
+			uniqueTargets = append(uniqueTargets, fetchTarget{
+				hashName:     hashName,
+				manifestType: cp.ManifestType,
+			})
+		}
 	}
 
-	fetched, err := s.fetchCategories(ctx, rv.CDNBaseURL, toFetch)
+	var removedCPs []CheckpointKey
+	for oldKey := range oldCheckpoints {
+		if _, ok := newCheckpoints[oldKey]; !ok {
+			removedCPs = append(removedCPs, oldKey)
+		}
+	}
+	sort.Slice(removedCPs, func(i, j int) bool {
+		pi, pj := platformOrderIndex(removedCPs[i].Platform), platformOrderIndex(removedCPs[j].Platform)
+		if pi != pj {
+			return pi < pj
+		}
+		return removedCPs[i].ManifestType < removedCPs[j].ManifestType
+	})
+
+	// Download all unique changed sub-manifest hashes before opening the DB read-write.
+	fetchedByHash, err := s.fetchUniqueHashes(ctx, rv.CDNBaseURL, uniqueTargets)
 	if err != nil {
 		return nil, err
 	}
 
-	// Open/create DB only after all CDN manifest downloads succeed.
-	if store == nil {
-		store, err = Open(dbPath)
-		if err != nil {
-			return nil, err
-		}
-		defer store.Close()
+	store, err := Open(dbPath)
+	if err != nil {
+		return nil, err
 	}
+	defer store.Close()
 
 	res := &SyncResult{
 		ResourceVersion:  resVer,
 		Created:          created,
-		FetchedManifests: len(fetched),
+		Migrated:         migrating,
+		FetchedManifests: len(uniqueTargets),
 		SkippedManifests: skipped,
 	}
 
@@ -232,48 +266,67 @@ func (s *Syncer) Sync(ctx context.Context, dbPath string, rv *masterdb.ResourceV
 		}
 	}()
 
-	// 1. Delete categories that were removed from the Windows manifest.
-	var removedCats []string
-	for oldType := range oldCheckpoints {
-		if _, ok := newCheckpoints[oldType]; !ok {
-			removedCats = append(removedCats, oldType)
+	// If upgrading from legacy v1 schema, drop old tables and recreate v2 tables inside the tx.
+	if migrating {
+		dropStmts := []string{
+			`DROP TABLE IF EXISTS manifest_checkpoints`,
+			`DROP TABLE IF EXISTS manifest_entries`,
+			`DROP TABLE IF EXISTS manifest_type_sizes`,
+			`DROP TABLE IF EXISTS download_size_summary`,
 		}
-	}
-	sort.Strings(removedCats)
-	for _, oldType := range removedCats {
-		delRes, err := tx.ExecContext(ctx, `DELETE FROM manifest_entries WHERE manifest_type = ?`, oldType)
-		if err != nil {
-			return nil, fmt.Errorf("delete removed manifest_type %q entries: %w", oldType, err)
+		for _, stmt := range dropStmts {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return nil, fmt.Errorf("drop legacy manifest table: %w", err)
+			}
 		}
-		if n, err := delRes.RowsAffected(); err == nil {
-			res.Deleted += int(n)
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM manifest_checkpoints WHERE manifest_type = ?`, oldType); err != nil {
-			return nil, fmt.Errorf("delete removed manifest_type %q checkpoint: %w", oldType, err)
+		if err := execSchemaV2(ctx, tx); err != nil {
+			return nil, err
 		}
 	}
 
-	// 2. Sync each new or modified category manifest row-by-row.
-	for _, fm := range fetched {
-		added, updated, deleted, err := syncCategoryTx(ctx, tx, fm.checkpoint, fm.entries, prevResVer != "")
+	// Group changed and removed checkpoints by manifest_type.
+	changedByType := make(map[string][]Checkpoint)
+	removedByType := make(map[string][]string)
+	affectedSet := make(map[string]struct{})
+	for _, cp := range changedCPs {
+		changedByType[cp.ManifestType] = append(changedByType[cp.ManifestType], cp)
+		affectedSet[cp.ManifestType] = struct{}{}
+	}
+	for _, rk := range removedCPs {
+		removedByType[rk.ManifestType] = append(removedByType[rk.ManifestType], rk.Platform)
+		affectedSet[rk.ManifestType] = struct{}{}
+	}
+	affectedTypes := make([]string, 0, len(affectedSet))
+	for mt := range affectedSet {
+		affectedTypes = append(affectedTypes, mt)
+	}
+	sort.Strings(affectedTypes)
+
+	hasExisting := !created && !migrating && prevResVer != ""
+	for _, mt := range affectedTypes {
+		added, updated, deleted, err := syncManifestTypeTx(
+			ctx, tx, mt, hasExisting,
+			changedByType[mt], removedByType[mt], fetchedByHash,
+		)
 		if err != nil {
-			return nil, fmt.Errorf("sync manifest_type %q: %w", fm.checkpoint.ManifestType, err)
+			return nil, fmt.Errorf("sync manifest_type %q: %w", mt, err)
 		}
 		res.Added += added
 		res.Updated += updated
 		res.Deleted += deleted
 	}
 
-	// 3. Recompute per-manifest_type and in-game download tier size breakdowns.
+	// Recompute per-platform manifest_type_sizes and download_size_summary.
 	breakdown, err := recomputeSizeBreakdownTx(ctx, tx)
 	if err != nil {
 		return nil, fmt.Errorf("recompute size breakdown: %w", err)
 	}
 	res.SizeBreakdown = breakdown
 
-	// 4. Record committed resource_version and updated_at timestamp.
+	// Record committed schema_version, resource_version, and updated_at timestamp.
 	nowUnix := strconv.FormatInt(s.now().UTC().Unix(), 10)
 	for _, kv := range [][2]string{
+		{metaKeySchemaVersion, currentSchemaVersion},
 		{metaKeyResourceVersion, resVer},
 		{metaKeyUpdatedAt, nowUnix},
 	} {
@@ -290,22 +343,43 @@ func (s *Syncer) Sync(ctx context.Context, dbPath string, rv *masterdb.ResourceV
 	committed = true
 
 	if s.logger != nil {
-		firstSize, fullSize := "-", "-"
-		if ft, ok := FindSummary(breakdown.Summary, CategoryFirstTimeDownload); ok {
-			firstSize = FormatBinarySize(ft.TotalBytes)
-		}
-		if fl, ok := FindSummary(breakdown.Summary, CategoryFullDownload); ok {
-			fullSize = FormatBinarySize(fl.TotalBytes)
-		}
-		s.logger.Printf("[manifestdb] synced %q to RES-VER=%s (created=%v, manifests=%d fetched/%d skipped, rows +%d / ~%d / -%d, first_time=%s, full=%s)",
-			dbPath, res.ResourceVersion, res.Created, res.FetchedManifests, res.SkippedManifests, res.Added, res.Updated, res.Deleted, firstSize, fullSize)
+		s.logger.Printf("[manifestdb] synced %q to RES-VER=%s (created=%v, migrated=%v, manifests=%d fetched/%d skipped, rows +%d / ~%d / -%d%s)",
+			dbPath, res.ResourceVersion, res.Created, res.Migrated, res.FetchedManifests, res.SkippedManifests,
+			res.Added, res.Updated, res.Deleted, formatMultiPlatformLogSuffix(breakdown))
 	}
 	return res, nil
 }
 
-func (s *Syncer) fetchCategories(ctx context.Context, cdnBase string, targets []Checkpoint) ([]fetchedManifest, error) {
+func formatMultiPlatformLogSuffix(bd *SizeBreakdown) string {
+	if bd == nil || len(bd.Summary) == 0 {
+		return ""
+	}
+	var parts []string
+	for _, p := range SupportedPlatforms {
+		ft, okFT := FindSummaryForPlatform(bd.Summary, p, CategoryFirstTimeDownload)
+		fl, okFL := FindSummaryForPlatform(bd.Summary, p, CategoryFullDownload)
+		all, okAll := FindSummaryForPlatform(bd.Summary, p, CategoryAllEntries)
+		if !okFT && !okFL && !okAll {
+			continue
+		}
+		fmtOpt := func(ds DownloadSummary, ok bool) string {
+			if !ok {
+				return "-"
+			}
+			return FormatBinarySize(ds.TotalBytes)
+		}
+		parts = append(parts, fmt.Sprintf("%s=%s/%s/%s", p, fmtOpt(ft, okFT), fmtOpt(fl, okFL), fmtOpt(all, okAll)))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return ", " + strings.Join(parts, ", ")
+}
+
+func (s *Syncer) fetchUniqueHashes(ctx context.Context, cdnBase string, targets []fetchTarget) (map[string][]masterdb.ManifestEntry, error) {
+	out := make(map[string][]masterdb.ManifestEntry, len(targets))
 	if len(targets) == 0 {
-		return nil, nil
+		return out, nil
 	}
 
 	workers := s.concurrency
@@ -319,7 +393,7 @@ func (s *Syncer) fetchCategories(ctx context.Context, cdnBase string, targets []
 	fetchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	results := make([]fetchedManifest, len(targets))
+	results := make([][]masterdb.ManifestEntry, len(targets))
 	jobs := make(chan int)
 
 	var (
@@ -344,17 +418,13 @@ func (s *Syncer) fetchCategories(ctx context.Context, cdnBase string, targets []
 				if fetchCtx.Err() != nil {
 					return
 				}
-				cp := targets[idx]
-				hashName := masterdb.CalHName(cp.Checksum, cp.Length, cp.ManifestType)
-				entries, err := s.src.FetchSubManifest(fetchCtx, cdnBase, hashName)
+				t := targets[idx]
+				entries, err := s.src.FetchSubManifest(fetchCtx, cdnBase, t.hashName)
 				if err != nil {
-					recordErr(fmt.Errorf("fetch %q manifest (%s): %w", cp.ManifestType, hashName, err))
+					recordErr(fmt.Errorf("fetch %q manifest (%s): %w", t.manifestType, t.hashName, err))
 					return
 				}
-				results[idx] = fetchedManifest{
-					checkpoint: cp,
-					entries:    entries,
-				}
+				results[idx] = entries
 			}
 		}()
 	}
@@ -378,22 +448,27 @@ func (s *Syncer) fetchCategories(ctx context.Context, cdnBase string, targets []
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return results, nil
+
+	for i, t := range targets {
+		out[t.hashName] = results[i]
+	}
+	return out, nil
 }
 
-func syncCategoryTx(
+func syncManifestTypeTx(
 	ctx context.Context,
 	tx *sql.Tx,
-	cp Checkpoint,
-	incoming []masterdb.ManifestEntry,
+	manifestType string,
 	hasExisting bool,
+	changed []Checkpoint,
+	removedPlatforms []string,
+	fetchedByHash map[string][]masterdb.ManifestEntry,
 ) (added, updated, deleted int, err error) {
 	existing := make(map[string]Entry)
 	if hasExisting {
-		rows, err := tx.QueryContext(ctx, `
-			SELECT name, dependencies, bundle_group, length, checksum, manifest_type, asset_kind, encryption_key
+		rows, err := tx.QueryContext(ctx, `SELECT `+selectEntryCols+`
 			FROM manifest_entries
-			WHERE manifest_type = ?`, cp.ManifestType)
+			WHERE manifest_type = ?`, manifestType)
 		if err != nil {
 			return 0, 0, 0, fmt.Errorf("load existing entries: %w", err)
 		}
@@ -412,45 +487,120 @@ func syncCategoryTx(
 		_ = rows.Close()
 	}
 
-	// Deduplicate incoming rows by Name (last occurrence wins if ever duplicated).
-	dedupedOrder := make([]string, 0, len(incoming))
-	incomingMap := make(map[string]Entry, len(incoming))
-	for _, r := range incoming {
-		if _, seen := incomingMap[r.Name]; !seen {
-			dedupedOrder = append(dedupedOrder, r.Name)
+	working := make(map[string]*Entry, len(existing))
+	for name, e := range existing {
+		cloned := cloneEntry(e)
+		working[name] = &cloned
+	}
+
+	// Clear removed platforms and delete their checkpoint rows.
+	for _, p := range removedPlatforms {
+		for _, e := range working {
+			setPlatformAsset(e, p, nil)
 		}
-		incomingMap[r.Name] = Entry{
-			Name:          r.Name,
-			Dependencies:  r.Dependencies,
-			BundleGroup:   r.BundleGroup,
-			Length:        r.Length,
-			Checksum:      r.Checksum,
-			ManifestType:  cp.ManifestType,
-			AssetKind:     r.AssetKind,
-			EncryptionKey: r.EncryptionKey,
+		if _, err := tx.ExecContext(ctx, `DELETE FROM manifest_checkpoints WHERE platform = ? AND manifest_type = ?`, p, manifestType); err != nil {
+			return 0, 0, 0, fmt.Errorf("delete removed checkpoint (%s, %s): %w", p, manifestType, err)
 		}
 	}
 
-	var toInsert []Entry
-	var toUpdate []Entry
-	for _, name := range dedupedOrder {
-		next := incomingMap[name]
-		old, ok := existing[name]
-		if !ok {
+	fetchedDeps := make(map[string][3]string)
+	var hasFetchedPlatform [3]bool
+
+	// Apply incoming rows for each changed platform and upsert its checkpoint.
+	for _, cp := range changed {
+		pIdx := platformOrderIndex(cp.Platform)
+		if pIdx < 3 {
+			hasFetchedPlatform[pIdx] = true
+		}
+
+		// Clear this platform on existing rows so dropped assets become nil.
+		for _, e := range working {
+			setPlatformAsset(e, cp.Platform, nil)
+		}
+
+		hashName := masterdb.CalHName(cp.Checksum, cp.Length, cp.ManifestType)
+		incoming := fetchedByHash[hashName]
+		for _, r := range incoming {
+			e := working[r.Name]
+			if e == nil {
+				e = &Entry{
+					Name:         r.Name,
+					ManifestType: manifestType,
+				}
+				working[r.Name] = e
+			}
+			setPlatformAsset(e, cp.Platform, &PlatformAsset{
+				BundleGroup:   r.BundleGroup,
+				Length:        r.Length,
+				Checksum:      r.Checksum,
+				AssetKind:     r.AssetKind,
+				EncryptionKey: r.EncryptionKey,
+			})
+			if pIdx < 3 {
+				deps := fetchedDeps[r.Name]
+				deps[pIdx] = r.Dependencies
+				fetchedDeps[r.Name] = deps
+			}
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO manifest_checkpoints (platform, manifest_type, length, checksum)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT(platform, manifest_type) DO UPDATE SET
+				length   = excluded.length,
+				checksum = excluded.checksum`,
+			cp.Platform, cp.ManifestType, cp.Length, cp.Checksum); err != nil {
+			return 0, 0, 0, fmt.Errorf("upsert checkpoint (%s, %s): %w", cp.Platform, cp.ManifestType, err)
+		}
+	}
+
+	// Reconcile shared Dependencies column (Windows -> Android -> iOS precedence).
+	for name, e := range working {
+		deps := fetchedDeps[name]
+		switch {
+		case e.Windows != nil:
+			if hasFetchedPlatform[0] {
+				e.Dependencies = deps[0]
+			}
+		case e.Android != nil:
+			if hasFetchedPlatform[1] {
+				e.Dependencies = deps[1]
+			}
+		case e.IOS != nil:
+			if hasFetchedPlatform[2] {
+				e.Dependencies = deps[2]
+			}
+		}
+	}
+
+	names := make([]string, 0, len(working))
+	for name := range working {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var (
+		toInsert []Entry
+		toUpdate []Entry
+		toDelete []string
+	)
+	for _, name := range names {
+		next := *working[name]
+		old, existed := existing[name]
+		if next.Windows == nil && next.Android == nil && next.IOS == nil {
+			if existed {
+				toDelete = append(toDelete, name)
+			}
+			continue
+		}
+		if !existed {
 			toInsert = append(toInsert, next)
 			continue
 		}
-		if old != next {
+		if !entriesEqual(old, next) {
 			toUpdate = append(toUpdate, next)
 		}
-		delete(existing, name)
 	}
-
-	var toDelete []string
-	for name := range existing {
-		toDelete = append(toDelete, name)
-	}
-	sort.Strings(toDelete)
 
 	if len(toInsert) > 0 {
 		if err := insertEntriesBatch(ctx, tx, toInsert); err != nil {
@@ -462,7 +612,10 @@ func syncCategoryTx(
 	if len(toUpdate) > 0 {
 		stmt, err := tx.PrepareContext(ctx, `
 			UPDATE manifest_entries
-			SET dependencies = ?, bundle_group = ?, length = ?, checksum = ?, asset_kind = ?, encryption_key = ?
+			SET dependencies = ?,
+				bundle_group_windows = ?, length_windows = ?, checksum_windows = ?, asset_kind_windows = ?, encryption_key_windows = ?,
+				bundle_group_android = ?, length_android = ?, checksum_android = ?, asset_kind_android = ?, encryption_key_android = ?,
+				bundle_group_ios = ?, length_ios = ?, checksum_ios = ?, asset_kind_ios = ?, encryption_key_ios = ?
 			WHERE manifest_type = ? AND name = ?`)
 		if err != nil {
 			return 0, 0, 0, fmt.Errorf("prepare update statement: %w", err)
@@ -470,16 +623,13 @@ func syncCategoryTx(
 		defer stmt.Close()
 
 		for _, e := range toUpdate {
-			if _, err := stmt.ExecContext(ctx,
-				e.Dependencies,
-				int64(e.BundleGroup),
-				e.Length,
-				e.Checksum,
-				int64(e.AssetKind),
-				int64(e.EncryptionKey),
-				e.ManifestType,
-				e.Name,
-			); err != nil {
+			args := make([]any, 0, 18)
+			args = append(args, e.Dependencies)
+			args = appendPlatformAssetArgs(args, e.Windows)
+			args = appendPlatformAssetArgs(args, e.Android)
+			args = appendPlatformAssetArgs(args, e.IOS)
+			args = append(args, e.ManifestType, e.Name)
+			if _, err := stmt.ExecContext(ctx, args...); err != nil {
 				return 0, 0, 0, fmt.Errorf("update entry %q: %w", e.Name, err)
 			}
 		}
@@ -494,24 +644,76 @@ func syncCategoryTx(
 		defer stmt.Close()
 
 		for _, name := range toDelete {
-			if _, err := stmt.ExecContext(ctx, cp.ManifestType, name); err != nil {
+			if _, err := stmt.ExecContext(ctx, manifestType, name); err != nil {
 				return 0, 0, 0, fmt.Errorf("delete entry %q: %w", name, err)
 			}
 		}
 		deleted = len(toDelete)
 	}
 
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO manifest_checkpoints (manifest_type, length, checksum)
-		VALUES (?, ?, ?)
-		ON CONFLICT(manifest_type) DO UPDATE SET
-			length   = excluded.length,
-			checksum = excluded.checksum`,
-		cp.ManifestType, cp.Length, cp.Checksum); err != nil {
-		return 0, 0, 0, fmt.Errorf("upsert checkpoint: %w", err)
-	}
-
 	return added, updated, deleted, nil
+}
+
+func clonePlatformAsset(pa *PlatformAsset) *PlatformAsset {
+	if pa == nil {
+		return nil
+	}
+	cp := *pa
+	return &cp
+}
+
+func cloneEntry(e Entry) Entry {
+	return Entry{
+		Name:         e.Name,
+		ManifestType: e.ManifestType,
+		Dependencies: e.Dependencies,
+		Windows:      clonePlatformAsset(e.Windows),
+		Android:      clonePlatformAsset(e.Android),
+		IOS:          clonePlatformAsset(e.IOS),
+	}
+}
+
+func setPlatformAsset(e *Entry, platform string, pa *PlatformAsset) {
+	switch platform {
+	case PlatformWindows:
+		e.Windows = pa
+	case PlatformAndroid:
+		e.Android = pa
+	case PlatformIOS:
+		e.IOS = pa
+	}
+}
+
+func platformAssetsEqual(a, b *PlatformAsset) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func entriesEqual(a, b Entry) bool {
+	return a.Name == b.Name &&
+		a.ManifestType == b.ManifestType &&
+		a.Dependencies == b.Dependencies &&
+		platformAssetsEqual(a.Windows, b.Windows) &&
+		platformAssetsEqual(a.Android, b.Android) &&
+		platformAssetsEqual(a.IOS, b.IOS)
+}
+
+func appendPlatformAssetArgs(args []any, pa *PlatformAsset) []any {
+	if pa == nil {
+		return append(args, nil, nil, nil, nil, nil)
+	}
+	return append(args,
+		int64(pa.BundleGroup),
+		pa.Length,
+		pa.Checksum,
+		int64(pa.AssetKind),
+		int64(pa.EncryptionKey),
+	)
 }
 
 func insertEntriesBatch(ctx context.Context, tx *sql.Tx, entries []Entry) error {
@@ -523,23 +725,22 @@ func insertEntriesBatch(ctx context.Context, tx *sql.Tx, entries []Entry) error 
 		batch := entries[start:end]
 
 		var sb strings.Builder
-		sb.WriteString(`INSERT INTO manifest_entries (name, dependencies, bundle_group, length, checksum, manifest_type, asset_kind, encryption_key) VALUES `)
-		args := make([]any, 0, len(batch)*8)
+		sb.WriteString(`INSERT INTO manifest_entries (
+			name, manifest_type, dependencies,
+			bundle_group_windows, length_windows, checksum_windows, asset_kind_windows, encryption_key_windows,
+			bundle_group_android, length_android, checksum_android, asset_kind_android, encryption_key_android,
+			bundle_group_ios, length_ios, checksum_ios, asset_kind_ios, encryption_key_ios
+		) VALUES `)
+		args := make([]any, 0, len(batch)*18)
 		for i, e := range batch {
 			if i > 0 {
 				sb.WriteByte(',')
 			}
-			sb.WriteString(`(?,?,?,?,?,?,?,?)`)
-			args = append(args,
-				e.Name,
-				e.Dependencies,
-				int64(e.BundleGroup),
-				e.Length,
-				e.Checksum,
-				e.ManifestType,
-				int64(e.AssetKind),
-				int64(e.EncryptionKey),
-			)
+			sb.WriteString(`(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+			args = append(args, e.Name, e.ManifestType, e.Dependencies)
+			args = appendPlatformAssetArgs(args, e.Windows)
+			args = appendPlatformAssetArgs(args, e.Android)
+			args = appendPlatformAssetArgs(args, e.IOS)
 		}
 		if _, err := tx.ExecContext(ctx, sb.String(), args...); err != nil {
 			return fmt.Errorf("batch insert %d entries: %w", len(batch), err)

@@ -266,11 +266,15 @@ func (r *Receiver) resolveCDNBase(cdnBase string) string {
 	return base
 }
 
-// FetchWindowsManifest fetches root.manifest.bsv for rv, locates the configured
-// platform entry (default "Windows"), and fetches/decodes that platform manifest.
-func (r *Receiver) FetchWindowsManifest(ctx context.Context, rv *ResourceVersionInfo) ([]ManifestEntry, error) {
+// FetchPlatformManifests fetches root.manifest.bsv once and downloads/decodes
+// the 3-column category pointer manifest for each requested platform name
+// (matched case-insensitively, e.g. "Windows", "Android", "iOS").
+func (r *Receiver) FetchPlatformManifests(ctx context.Context, rv *ResourceVersionInfo, platforms []string) (map[string][]ManifestEntry, error) {
 	if rv == nil || strings.TrimSpace(rv.ResourceVersion) == "" {
 		return nil, errors.New("resource version info cannot be nil or empty")
+	}
+	if len(platforms) == 0 {
+		return nil, errors.New("at least one platform must be requested")
 	}
 	resVer := strings.TrimSpace(rv.ResourceVersion)
 	cdnBase := r.resolveCDNBase(rv.CDNBaseURL)
@@ -281,19 +285,41 @@ func (r *Receiver) FetchWindowsManifest(ctx context.Context, rv *ResourceVersion
 	if err != nil {
 		return nil, fmt.Errorf("fetch root manifest (%s): %w", rootURL, err)
 	}
-	platformEntry, ok := findEntry(rootEntries, r.platform)
-	if !ok {
-		return nil, fmt.Errorf("platform %q not found in root manifest", r.platform)
-	}
 
-	platformHash := CalHName(platformEntry.Checksum, platformEntry.Length, platformEntry.Name)
-	platformURL := manifestCDNURL(cdnBase, platformHash)
-	r.logf("fetching %s manifest (%d root entries): %s", r.platform, len(rootEntries), platformURL)
-	platformEntries, err := r.fetchManifestEntries(ctx, platformURL)
-	if err != nil {
-		return nil, fmt.Errorf("fetch %s manifest (%s): %w", r.platform, platformURL, err)
+	out := make(map[string][]ManifestEntry, len(platforms))
+	for _, platform := range platforms {
+		trimmed := strings.TrimSpace(platform)
+		if trimmed == "" {
+			return nil, errors.New("platform name cannot be empty")
+		}
+		if _, dup := out[trimmed]; dup {
+			continue
+		}
+		platformEntry, ok := findEntry(rootEntries, trimmed)
+		if !ok {
+			return nil, fmt.Errorf("platform %q not found in root manifest", trimmed)
+		}
+
+		platformHash := CalHName(platformEntry.Checksum, platformEntry.Length, platformEntry.Name)
+		platformURL := manifestCDNURL(cdnBase, platformHash)
+		r.logf("fetching %s manifest (%d root entries): %s", trimmed, len(rootEntries), platformURL)
+		platformEntries, err := r.fetchManifestEntries(ctx, platformURL)
+		if err != nil {
+			return nil, fmt.Errorf("fetch %s manifest (%s): %w", trimmed, platformURL, err)
+		}
+		out[trimmed] = platformEntries
 	}
-	return platformEntries, nil
+	return out, nil
+}
+
+// FetchWindowsManifest fetches root.manifest.bsv for rv, locates the configured
+// platform entry (default "Windows"), and fetches/decodes that platform manifest.
+func (r *Receiver) FetchWindowsManifest(ctx context.Context, rv *ResourceVersionInfo) ([]ManifestEntry, error) {
+	res, err := r.FetchPlatformManifests(ctx, rv, []string{r.platform})
+	if err != nil {
+		return nil, err
+	}
+	return res[r.platform], nil
 }
 
 // FetchSubManifest downloads and decodes a category manifest identified by hashName

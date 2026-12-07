@@ -475,6 +475,78 @@ func TestFetchWindowsAndSubManifest(t *testing.T) {
 	}
 }
 
+func TestFetchPlatformManifests(t *testing.T) {
+	store, err := savedata.LoadOrInit(filepath.Join(t.TempDir(), "savedata.json"))
+	if err != nil {
+		t.Fatalf("LoadOrInit() error = %v", err)
+	}
+
+	winLZ4 := compressLZ4Frame(t, buildSimpleBSV([]simplifiedEntry{
+		{Name: "master", Size: 100, Checksum: 1},
+		{Name: "story", Size: 200, Checksum: 2},
+	}))
+	andLZ4 := compressLZ4Frame(t, buildSimpleBSV([]simplifiedEntry{
+		{Name: "master", Size: 100, Checksum: 1},
+		{Name: "story", Size: 201, Checksum: 3},
+	}))
+	iosLZ4 := compressLZ4Frame(t, buildSimpleBSV([]simplifiedEntry{
+		{Name: "master", Size: 100, Checksum: 1},
+		{Name: "story", Size: 202, Checksum: 4},
+	}))
+
+	winHash := CalHName(11, int64(len(winLZ4)), "Windows")
+	andHash := CalHName(22, int64(len(andLZ4)), "Android")
+	iosHash := CalHName(33, int64(len(iosLZ4)), "iOS")
+
+	rootBSV := buildSimpleBSV([]simplifiedEntry{
+		{Name: "Windows", Size: int64(len(winLZ4)), Checksum: 11},
+		{Name: "Android", Size: int64(len(andLZ4)), Checksum: 22},
+		{Name: "iOS", Size: int64(len(iosLZ4)), Checksum: 33},
+	})
+
+	rootHits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/dl/vertical/10009999/manifests/manifestdat/root.manifest.bsv":
+			rootHits++
+			_, _ = w.Write(rootBSV)
+		case fmt.Sprintf("/dl/vertical/resources/Manifest/%s/%s", winHash[:2], winHash):
+			_, _ = w.Write(winLZ4)
+		case fmt.Sprintf("/dl/vertical/resources/Manifest/%s/%s", andHash[:2], andHash):
+			_, _ = w.Write(andLZ4)
+		case fmt.Sprintf("/dl/vertical/resources/Manifest/%s/%s", iosHash[:2], iosHash):
+			_, _ = w.Write(iosLZ4)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	recv, err := New(store, nil, WithCDNBaseURL(srv.URL+"/dl/vertical/"), WithHTTPClient(srv.Client()))
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	rv := &ResourceVersionInfo{ResourceVersion: "10009999", CDNBaseURL: srv.URL + "/dl/vertical/"}
+	got, err := recv.FetchPlatformManifests(context.Background(), rv, []string{"Windows", "Android", "iOS"})
+	if err != nil {
+		t.Fatalf("FetchPlatformManifests() error = %v", err)
+	}
+	if rootHits != 1 {
+		t.Fatalf("root.manifest.bsv fetched %d times, want 1", rootHits)
+	}
+	if len(got) != 3 ||
+		len(got["Windows"]) != 2 || got["Windows"][1].Checksum != 2 ||
+		len(got["Android"]) != 2 || got["Android"][1].Checksum != 3 ||
+		len(got["iOS"]) != 2 || got["iOS"][1].Checksum != 4 {
+		t.Fatalf("unexpected platform manifests: %+v", got)
+	}
+
+	if _, err := recv.FetchPlatformManifests(context.Background(), rv, []string{"Windows", "PlayStation"}); err == nil {
+		t.Fatal("expected error for missing platform PlayStation")
+	}
+}
+
 func compressLZ4Frame(t *testing.T, src []byte) []byte {
 	t.Helper()
 	var buf bytes.Buffer

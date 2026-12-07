@@ -165,17 +165,32 @@ func formatTelegramPingMessage(status discordbot.BotStatus, now time.Time) strin
 	}
 
 	if len(status.DownloadSizes) > 0 {
-		first, hasFirst := manifestdb.FindSummary(status.DownloadSizes, manifestdb.CategoryFirstTimeDownload)
-		full, hasFull := manifestdb.FindSummary(status.DownloadSizes, manifestdb.CategoryFullDownload)
-		if hasFirst || hasFull {
-			sb.WriteString("\n\n<b>Game Size (Windows)</b>")
-			if hasFirst {
-				fmt.Fprintf(&sb, "\nFirst-time Download: <code>%s</code> (%s files)",
-					manifestdb.FormatBinarySize(first.TotalBytes), manifestdb.FormatCount(first.FileCount))
+		var lines []string
+		for _, platform := range manifestdb.SupportedPlatforms {
+			first, hasFirst := manifestdb.FindSummaryForPlatform(status.DownloadSizes, platform, manifestdb.CategoryFirstTimeDownload)
+			full, hasFull := manifestdb.FindSummaryForPlatform(status.DownloadSizes, platform, manifestdb.CategoryFullDownload)
+			all, hasAll := manifestdb.FindSummaryForPlatform(status.DownloadSizes, platform, manifestdb.CategoryAllEntries)
+			if !hasFirst && !hasFull && !hasAll {
+				continue
 			}
-			if hasFull {
-				fmt.Fprintf(&sb, "\nFull Download: <code>%s</code> (%s files)",
-					manifestdb.FormatBinarySize(full.TotalBytes), manifestdb.FormatCount(full.FileCount))
+			fmtTier := func(ds manifestdb.DownloadSummary, ok bool) string {
+				if !ok {
+					return "<code>-</code>"
+				}
+				return "<code>" + manifestdb.FormatBinarySize(ds.TotalBytes) + "</code>"
+			}
+			lines = append(lines, fmt.Sprintf("%s: %s / %s / %s",
+				platform,
+				fmtTier(first, hasFirst),
+				fmtTier(full, hasFull),
+				fmtTier(all, hasAll),
+			))
+		}
+		if len(lines) > 0 {
+			sb.WriteString("\n\n<b>Game Size</b> (First-time / Full / All)")
+			for _, line := range lines {
+				sb.WriteByte('\n')
+				sb.WriteString(line)
 			}
 		}
 	}
