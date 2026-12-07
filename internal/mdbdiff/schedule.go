@@ -15,6 +15,32 @@ const (
 	textCategoryChampionsCup  = 206
 )
 
+// Race condition and course layout enum values from master.mdb.
+const (
+	groundConditionNone = 0
+	groundConditionGood = 1 // Firm
+	groundConditionSoft = 2 // Good
+	groundConditionHard = 3 // Soft
+	groundConditionBad  = 4 // Heavy
+
+	weatherNone              = 0
+	weatherSunny             = 1
+	weatherCloudy            = 2
+	weatherRainy             = 3
+	weatherSnow              = 4
+	subWeatherSlightlyCloudy = 5
+
+	courseAroundNone         = 1
+	courseAroundInner        = 2
+	courseAroundOuter        = 3
+	courseAroundOuterToInner = 4
+
+	raceTimeMorning   = 1
+	raceTimeAfternoon = 2
+	raceTimeEvening   = 3
+	raceTimeNight     = 4
+)
+
 // EntryChange represents a modified record between old and new databases.
 type EntryChange[T any] struct {
 	Old T
@@ -396,6 +422,19 @@ func loadChampionsCourseMap(db *sql.DB) (map[int64]string, error) {
 		turnExpr = "rcs.turn"
 	}
 
+	riCols, _, err := tableMeta(db, "race_instance")
+	if err != nil {
+		return nil, err
+	}
+	riColSet := make(map[string]bool, len(riCols))
+	for _, c := range riCols {
+		riColSet[c.Name] = true
+	}
+	timeExpr := "0"
+	if riColSet["time"] {
+		timeExpr = "ri.time"
+	}
+
 	hasRaceCond, err := tableExists(db, "race_condition")
 	if err != nil {
 		return nil, err
@@ -414,14 +453,14 @@ func loadChampionsCourseMap(db *sql.DB) (map[int64]string, error) {
 	tracks := texts[textCategoryRaceTrack]
 
 	query := fmt.Sprintf(`
-		SELECT crc.champions_id, rcs.race_track_id, rcs.ground, rcs.distance, %s, %s, %s
+		SELECT crc.champions_id, rcs.race_track_id, rcs.ground, rcs.distance, %s, %s, %s, %s
 		FROM champions_race_condition crc
 		JOIN race_instance ri ON ri.id = crc.race_instance_id
 		JOIN race r ON r.id = ri.race_id
 		JOIN race_course_set rcs ON rcs.id = r.course_set
 		%s
 		ORDER BY crc.champions_id ASC, crc.round_id ASC`,
-		inoutExpr, turnExpr, condCols, condJoin)
+		inoutExpr, turnExpr, timeExpr, condCols, condJoin)
 
 	rows, err := db.Query(query)
 	if err != nil {
@@ -432,11 +471,11 @@ func loadChampionsCourseMap(db *sql.DB) (map[int64]string, error) {
 	seen := make(map[int64]map[string]struct{})
 	lists := make(map[int64][]string)
 	for rows.Next() {
-		var champID, trackID, ground, distance, inout, turn, season, weather, condGround int64
-		if err := rows.Scan(&champID, &trackID, &ground, &distance, &inout, &turn, &season, &weather, &condGround); err != nil {
+		var champID, trackID, ground, distance, inout, turn, raceTime, season, weather, condGround int64
+		if err := rows.Scan(&champID, &trackID, &ground, &distance, &inout, &turn, &raceTime, &season, &weather, &condGround); err != nil {
 			return nil, err
 		}
-		label := formatCourseLabel(tracks[trackID], trackID, ground, distance, inout, turn, season, weather, condGround)
+		label := formatCourseLabel(tracks[trackID], trackID, ground, distance, inout, turn, raceTime, season, weather, condGround)
 		if seen[champID] == nil {
 			seen[champID] = make(map[string]struct{})
 		}
@@ -454,7 +493,7 @@ func loadChampionsCourseMap(db *sql.DB) (map[int64]string, error) {
 	return out, nil
 }
 
-func formatCourseLabel(trackName string, trackID, surfaceCode, distance, inout, turn, season, weather, condGround int64) string {
+func formatCourseLabel(trackName string, trackID, surfaceCode, distance, inout, turn, raceTime, season, weather, condGround int64) string {
 	track := strings.TrimSpace(trackName)
 	if track == "" {
 		track = fmt.Sprintf("Track %d", trackID)
@@ -469,15 +508,6 @@ func formatCourseLabel(trackName string, trackID, surfaceCode, distance, inout, 
 	}
 	parts = append(parts, fmt.Sprintf("%dm", distance))
 
-	switch inout {
-	case 2:
-		parts = append(parts, "Inner")
-	case 3:
-		parts = append(parts, "Outer")
-	case 4:
-		parts = append(parts, "Outer→Inner")
-	}
-
 	switch turn {
 	case 1:
 		parts = append(parts, "Right")
@@ -490,6 +520,14 @@ func formatCourseLabel(trackName string, trackID, surfaceCode, distance, inout, 
 	base := strings.Join(parts, " ")
 
 	var conds []string
+	switch inout {
+	case courseAroundInner:
+		conds = append(conds, "Inner")
+	case courseAroundOuter:
+		conds = append(conds, "Outer")
+	case courseAroundOuterToInner:
+		conds = append(conds, "Outer to Inner")
+	}
 	switch season {
 	case 1, 5:
 		conds = append(conds, "Spring")
@@ -501,28 +539,40 @@ func formatCourseLabel(trackName string, trackID, surfaceCode, distance, inout, 
 		conds = append(conds, "Winter")
 	}
 	switch weather {
-	case 1:
+	case weatherSunny:
 		conds = append(conds, "Sunny")
-	case 2:
+	case weatherCloudy:
 		conds = append(conds, "Cloudy")
-	case 3:
+	case weatherRainy:
 		conds = append(conds, "Rainy")
-	case 4:
+	case weatherSnow:
 		conds = append(conds, "Snowy")
+	case subWeatherSlightlyCloudy:
+		conds = append(conds, "Slightly Cloudy")
 	}
 	switch condGround {
-	case 1:
+	case groundConditionGood:
 		conds = append(conds, "Firm")
-	case 2:
+	case groundConditionSoft:
 		conds = append(conds, "Good")
-	case 3:
+	case groundConditionHard:
 		conds = append(conds, "Soft")
-	case 4:
+	case groundConditionBad:
 		conds = append(conds, "Heavy")
+	}
+	switch raceTime {
+	case raceTimeMorning:
+		conds = append(conds, "Morning")
+	case raceTimeAfternoon:
+		conds = append(conds, "Afternoon")
+	case raceTimeEvening:
+		conds = append(conds, "Evening")
+	case raceTimeNight:
+		conds = append(conds, "Night")
 	}
 
 	if len(conds) > 0 {
-		return fmt.Sprintf("%s (%s)", base, strings.Join(conds, ", "))
+		return fmt.Sprintf("%s (%s)", base, strings.Join(conds, " / "))
 	}
 	return base
 }

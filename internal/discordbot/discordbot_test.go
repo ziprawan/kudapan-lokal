@@ -572,7 +572,7 @@ func TestFormatResourceUpdateMessageAndStartTimeOrder(t *testing.T) {
 		},
 		Champions: mdbdiff.ChampionsDiff{
 			Added: []mdbdiff.ChampionsScheduleEvent{
-				{ID: 22, Title: "Aquarius Cup", Course: "Tokyo Dirt 1600m Left (Winter, Snowy, Soft)", StartTime: t0.Add(24 * time.Hour), EndTime: t0.Add(120 * time.Hour)},
+				{ID: 22, Title: "Aquarius Cup", Course: "Tokyo Dirt 1600m Left (Winter / Snowy / Soft / Afternoon)", StartTime: t0.Add(24 * time.Hour), EndTime: t0.Add(120 * time.Hour)},
 			},
 		},
 		Announce: mdbdiff.AnnounceDiff{
@@ -678,7 +678,7 @@ func TestFormatResourceUpdateMessageAndStartTimeOrder(t *testing.T) {
 	}
 
 	// Verify CM course summary, custom campaign text, and category 187 -> Campaign #id fallback (no category 188).
-	if !strings.Contains(msg, "Tokyo Dirt 1600m Left (Winter, Snowy, Soft)") {
+	if !strings.Contains(msg, "Tokyo Dirt 1600m Left (Winter / Snowy / Soft / Afternoon)") {
 		t.Errorf("missing expected CM course summary:\n%s", msg)
 	}
 	for _, want := range []string{

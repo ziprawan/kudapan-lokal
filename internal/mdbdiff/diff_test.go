@@ -396,7 +396,7 @@ func TestLoadChampionsDetailedCourseSummary(t *testing.T) {
 	schema := []string{
 		`CREATE TABLE text_data (id INTEGER NOT NULL, category INTEGER NOT NULL, "index" INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY(category, "index"))`,
 		`CREATE TABLE champions_race_condition (champions_id INTEGER NOT NULL, round_id INTEGER NOT NULL, race_instance_id INTEGER NOT NULL, race_condition_id INTEGER NOT NULL, PRIMARY KEY(champions_id, round_id))`,
-		`CREATE TABLE race_instance (id INTEGER PRIMARY KEY, race_id INTEGER NOT NULL)`,
+		`CREATE TABLE race_instance (id INTEGER PRIMARY KEY, race_id INTEGER NOT NULL, time INTEGER NOT NULL)`,
 		`CREATE TABLE race (id INTEGER PRIMARY KEY, course_set INTEGER NOT NULL)`,
 		`CREATE TABLE race_course_set (id INTEGER PRIMARY KEY, race_track_id INTEGER NOT NULL, distance INTEGER NOT NULL, ground INTEGER NOT NULL, inout INTEGER NOT NULL, turn INTEGER NOT NULL)`,
 		`CREATE TABLE race_condition (id INTEGER PRIMARY KEY, season INTEGER NOT NULL, weather INTEGER NOT NULL, ground INTEGER NOT NULL)`,
@@ -408,26 +408,32 @@ func TestLoadChampionsDetailedCourseSummary(t *testing.T) {
 			(206, 206, 22, 'Aquarius Cup'),
 			(206, 206, 15, 'Cancer Cup'),
 			(206, 206, 11, 'Pisces Cup'),
+			(206, 206, 19, 'Scorpio Cup'),
 			(35, 35, 10006, 'Tokyo'),
+			(35, 35, 10008, 'Kyoto'),
 			(35, 35, 10009, 'Hanshin')`,
 		`INSERT INTO race_course_set VALUES
 			(201, 10006, 1600, 2, 1, 2),
 			(202, 10009, 2200, 1, 2, 1),
-			(203, 10009, 3200, 1, 4, 1)`,
+			(203, 10009, 3200, 1, 4, 1),
+			(204, 10008, 2200, 1, 3, 1)`,
 		`INSERT INTO race_condition VALUES
 			(1, 4, 4, 3),
 			(2, 2, 2, 2),
-			(3, 1, 3, 4)`,
-		`INSERT INTO race VALUES (101, 201), (102, 202), (103, 203)`,
-		`INSERT INTO race_instance VALUES (1, 101), (2, 102), (3, 103)`,
+			(3, 1, 3, 4),
+			(4, 3, 5, 1)`,
+		`INSERT INTO race VALUES (101, 201), (102, 202), (103, 203), (104, 204)`,
+		`INSERT INTO race_instance VALUES (1, 101, 4), (2, 102, 3), (3, 103, 2), (4, 104, 1)`,
 		`INSERT INTO champions_race_condition VALUES
 			(22, 0, 1, 1),
 			(15, 0, 2, 2),
-			(11, 0, 3, 3)`,
+			(11, 0, 3, 3),
+			(19, 0, 4, 4)`,
 		`INSERT INTO champions_round_schedule VALUES
 			(1, 11, 1, 0, 1700000000, 1700100000, 0, 0),
 			(2, 15, 1, 0, 1700100000, 1700200000, 0, 0),
-			(3, 22, 1, 0, 1700200000, 1700300000, 0, 0)`,
+			(3, 22, 1, 0, 1700200000, 1700300000, 0, 0),
+			(4, 19, 1, 0, 1700300000, 1700400000, 0, 0)`,
 	})
 
 	milestones, err := LoadChampionsRoundMilestonesAfter(dbPath, 0)
@@ -435,9 +441,10 @@ func TestLoadChampionsDetailedCourseSummary(t *testing.T) {
 		t.Fatalf("LoadChampionsRoundMilestonesAfter() error = %v", err)
 	}
 	want := []string{
-		"Hanshin Turf 3200m Outer→Inner Right (Spring, Rainy, Heavy)",
-		"Hanshin Turf 2200m Inner Right (Summer, Cloudy, Good)",
-		"Tokyo Dirt 1600m Left (Winter, Snowy, Soft)",
+		"Hanshin Turf 3200m Right (Outer to Inner / Spring / Rainy / Heavy / Afternoon)",
+		"Hanshin Turf 2200m Right (Inner / Summer / Cloudy / Good / Evening)",
+		"Tokyo Dirt 1600m Left (Winter / Snowy / Soft / Night)",
+		"Kyoto Turf 2200m Right (Outer / Fall / Slightly Cloudy / Firm / Morning)",
 	}
 	if len(milestones) != len(want) {
 		t.Fatalf("got %d milestones, want %d", len(milestones), len(want))
@@ -446,6 +453,156 @@ func TestLoadChampionsDetailedCourseSummary(t *testing.T) {
 		if m.Course != want[i] {
 			t.Errorf("milestone[%d].Course = %q, want %q", i, m.Course, want[i])
 		}
+	}
+}
+
+func TestFormatCourseLabel(t *testing.T) {
+	cases := []struct {
+		name       string
+		trackName  string
+		trackID    int64
+		surface    int64
+		distance   int64
+		inout      int64
+		turn       int64
+		raceTime   int64
+		season     int64
+		weather    int64
+		condGround int64
+		want       string
+	}{
+		{
+			name:       "full 5-part conditions with inner",
+			trackName:  "Nakayama",
+			trackID:    10005,
+			surface:    1,
+			distance:   2000,
+			inout:      courseAroundInner,
+			turn:       1,
+			raceTime:   raceTimeAfternoon,
+			season:     1,
+			weather:    weatherSunny,
+			condGround: groundConditionGood,
+			want:       "Nakayama Turf 2000m Right (Inner / Spring / Sunny / Firm / Afternoon)",
+		},
+		{
+			name:       "courseAround None omitted",
+			trackName:  "Chukyo",
+			trackID:    10007,
+			surface:    1,
+			distance:   1200,
+			inout:      courseAroundNone,
+			turn:       2,
+			raceTime:   raceTimeAfternoon,
+			season:     4,
+			weather:    weatherSunny,
+			condGround: groundConditionGood,
+			want:       "Chukyo Turf 1200m Left (Winter / Sunny / Firm / Afternoon)",
+		},
+		{
+			name:       "outer and slightly cloudy with morning",
+			trackName:  "Kyoto",
+			trackID:    10008,
+			surface:    1,
+			distance:   3200,
+			inout:      courseAroundOuter,
+			turn:       1,
+			raceTime:   raceTimeMorning,
+			season:     5,
+			weather:    subWeatherSlightlyCloudy,
+			condGround: groundConditionSoft,
+			want:       "Kyoto Turf 3200m Right (Outer / Spring / Slightly Cloudy / Good / Morning)",
+		},
+		{
+			name:       "outer to inner with rainy heavy evening",
+			trackName:  "Hanshin",
+			trackID:    10009,
+			surface:    1,
+			distance:   3200,
+			inout:      courseAroundOuterToInner,
+			turn:       1,
+			raceTime:   raceTimeEvening,
+			season:     2,
+			weather:    weatherRainy,
+			condGround: groundConditionBad,
+			want:       "Hanshin Turf 3200m Right (Outer to Inner / Summer / Rainy / Heavy / Evening)",
+		},
+		{
+			name:       "dirt straight with snowy soft night",
+			trackName:  "Niigata",
+			trackID:    10003,
+			surface:    2,
+			distance:   1000,
+			inout:      courseAroundNone,
+			turn:       4,
+			raceTime:   raceTimeNight,
+			season:     3,
+			weather:    weatherSnow,
+			condGround: groundConditionHard,
+			want:       "Niigata Dirt 1000m Straight (Fall / Snowy / Soft / Night)",
+		},
+		{
+			name:       "none weather and ground omitted",
+			trackName:  "Tokyo",
+			trackID:    10006,
+			surface:    1,
+			distance:   2400,
+			inout:      courseAroundNone,
+			turn:       2,
+			raceTime:   0,
+			season:     1,
+			weather:    weatherNone,
+			condGround: groundConditionNone,
+			want:       "Tokyo Turf 2400m Left (Spring)",
+		},
+		{
+			name:       "empty track name fallback and cloudy",
+			trackName:  "   ",
+			trackID:    10099,
+			surface:    1,
+			distance:   1800,
+			inout:      0,
+			turn:       0,
+			raceTime:   raceTimeAfternoon,
+			season:     0,
+			weather:    weatherCloudy,
+			condGround: groundConditionNone,
+			want:       "Track 10099 Turf 1800m (Cloudy / Afternoon)",
+		},
+		{
+			name:       "no conditions omits parentheses",
+			trackName:  "Hanshin",
+			trackID:    10009,
+			surface:    1,
+			distance:   2000,
+			inout:      courseAroundNone,
+			turn:       0,
+			raceTime:   0,
+			season:     0,
+			weather:    weatherNone,
+			condGround: groundConditionNone,
+			want:       "Hanshin Turf 2000m",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatCourseLabel(
+				tc.trackName,
+				tc.trackID,
+				tc.surface,
+				tc.distance,
+				tc.inout,
+				tc.turn,
+				tc.raceTime,
+				tc.season,
+				tc.weather,
+				tc.condGround,
+			)
+			if got != tc.want {
+				t.Errorf("formatCourseLabel() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

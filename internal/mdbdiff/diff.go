@@ -178,9 +178,13 @@ func openReadOnlySQLite(path string) (*sql.DB, error) {
 	if _, err := os.Stat(abs); err != nil {
 		return nil, err
 	}
+	slashPath := filepath.ToSlash(abs)
+	if !strings.HasPrefix(slashPath, "/") {
+		slashPath = "/" + slashPath
+	}
 	dsn := (&url.URL{
 		Scheme:   "file",
-		Path:     filepath.ToSlash(abs),
+		Path:     slashPath,
 		RawQuery: "mode=ro",
 	}).String()
 	db, err := sql.Open("sqlite", dsn)
