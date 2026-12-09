@@ -20,7 +20,7 @@
 
 | File | Role |
 |---|---|
-| [store.go](./store.go) | Schema v2 DDL, `Store` lifecycle & queries (`Open`, `ResourceVersion`, `ListCheckpoints`, `ListByManifestType`, `GetEntry`, `CountEntries`), and `NeedsSync` |
+| [store.go](./store.go) | Schema v2 DDL, `Store` lifecycle & queries (`Open`, `ResourceVersion`, `ListCheckpoints`, `ListByManifestType`, `GetEntry`, `GetEntryByName`, `CountEntries`), and `NeedsSync` |
 | [sync.go](./sync.go) | `ManifestSource` interface, concurrent `Syncer`, incremental checkpoint diffing, v1→v2 migration, dependency precedence reconciliation, and batched writes |
 | [size.go](./size.go) | `AssetBundleGroup` bitflags, transitive dependency graph traversal, `RecomputeSizeBreakdown`, `EnsureSizeBreakdown`, `ReadDownloadSummary`, and size/count formatters |
 | [manifestdb_test.go](./manifestdb_test.go) | Unit tests for sync creation, incremental updates, v1→v2 migration, size calculations, and read-only queries |
@@ -32,7 +32,7 @@
 ### Store & Queries (`store.go`)
 - Constants & vars: `DefaultDBPath = "data/manifest.db"`, `PlatformWindows`, `PlatformAndroid`, `PlatformIOS`, `SupportedPlatforms = ["Windows", "Android", "iOS"]`.
 - Models: `PlatformAsset` (`BundleGroup`, `Length`, `Checksum`, `AssetKind`, `EncryptionKey`), `Entry` (`Name`, `ManifestType`, `Dependencies`, `Windows`/`Android`/`IOS`, `Platform(string)`), `CheckpointKey`, `Checkpoint`.
-- `Store`: `Open(dbPath)`, `Close()`, `ResourceVersion(ctx)`, `SchemaVersion(ctx)`, `ListCheckpoints(ctx)`, `ListByManifestType(ctx, manifestType)`, `GetEntry(ctx, manifestType, name)`, `CountEntries(ctx)`.
+- `Store`: `Open(dbPath)`, `Close()`, `ResourceVersion(ctx)`, `SchemaVersion(ctx)`, `ListCheckpoints(ctx)`, `ListByManifestType(ctx, manifestType)`, `GetEntry(ctx, manifestType, name)`, `GetEntryByName(ctx, name)`, `CountEntries(ctx)`.
 - `NeedsSync(dbPath, targetResVer) (bool, error)` — Read-only check returning `true` if the DB is missing, empty, older than schema v2, or on a different `resource_version`.
 
 ### Syncer (`sync.go`)

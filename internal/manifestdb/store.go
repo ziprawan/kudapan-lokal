@@ -296,6 +296,23 @@ func (s *Store) GetEntry(ctx context.Context, manifestType, name string) (Entry,
 	return e, true, nil
 }
 
+// GetEntryByName returns a single entry by name across all manifest_types (using
+// idx_manifest_entries_name), or (Entry{}, false, nil) if absent.
+func (s *Store) GetEntryByName(ctx context.Context, name string) (Entry, bool, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+selectEntryCols+`
+		FROM manifest_entries
+		WHERE name = ?
+		LIMIT 1`, name)
+	e, err := scanEntry(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Entry{}, false, nil
+	}
+	if err != nil {
+		return Entry{}, false, fmt.Errorf("query manifest_entries by name (%s): %w", name, err)
+	}
+	return e, true, nil
+}
+
 // CountEntries returns the total number of asset rows stored in manifest_entries.
 func (s *Store) CountEntries(ctx context.Context) (int, error) {
 	var count int

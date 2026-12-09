@@ -20,9 +20,12 @@
 | File | Role |
 |---|---|
 | [client.go](./client.go) | `Client`, functional `Option`/`RequestOption` types, HTTP execution with exact header casing, and `Call`/`CallInto`/`CallRaw` |
+| [hash.go](./hash.go) | `CalHName` and `CalHNameBytes` CDN resource hashname derivation (`Base32NoPad(SHA-1(...))`) |
+| [downloader.go](./downloader.go) | `AssetDownloader`, 41-category `AssetEndpoint`/`BuildAssetURL` table, read-only SQLite `ResolveAsset`, and `DownloadByName`/`DownloadByNameToFile` |
 | [crypto.go](./crypto.go) | Salted MD5 (`MD5Game`, `ComputeInitialSID`), `DeriveIV`, AES-256-CBC + PKCS#7 `EncryptBody` and `DecryptBody` |
 | [packet.go](./packet.go) | Binary header framing (`HeaderParams`, `BuildHeader`, `ParseHeader`), `EncodePayloadMap`, `EncodeRequest`, and `DecodeResponse*` helpers |
 | [client_test.go](./client_test.go) | Unit tests for HTTP client headers, options, error handling, and round-trip calls |
+| [downloader_test.go](./downloader_test.go) | Unit tests for `CalHName`, endpoint mapping, URL formatting, SQLite manifest lookup, and CDN asset downloads |
 | [crypto_test.go](./crypto_test.go) | Unit tests for SID hashing, IV derivation, PKCS#7 padding, and AES-256-CBC encryption/decryption |
 | [packet_test.go](./packet_test.go) | Unit tests for binary header layout and Base64 packet encoding/decoding |
 | [live_test.go](./live_test.go) | Opt-in live API test (`UMA_LIVE_TEST=1`) calling `tool/get_pre_download_resource_version` |
@@ -55,6 +58,15 @@
 - `HeaderParams` — Binary header struct (`Prefix`, `SID`, `UDID`, `ResponseKey`, optional `AuthKey`).
 - Functions: `BuildHeader`, `ParseHeader`, `EncodePayloadMap`, `EncodeRequest`, `DecodeResponseRaw`, `DecodeResponseMap`, `DecodeResponseInto`.
 
+### CDN Hashname & Manifest Asset Downloader (`hash.go`, `downloader.go`)
+- Constants: `DefaultResourceURL = "https://assets-umamusume-en.akamaized.net/dl/vertical"`, `DefaultManifestDBPath = "data/manifest.db"`, `EnvManifestDBPath = "MANIFEST_DB_PATH"`.
+- Errors: `ErrAssetNotFound`, `ErrUnknownManifestType`, `ErrWindowsAssetMissing`.
+- Hash helpers: `CalHName(checksum, length int64, name string) string`, `CalHNameBytes`.
+- Endpoint helpers: `AssetEndpoint(manifestType string) (string, bool)`, `BuildAssetURL(resourceURL, manifestType, hashName string) (string, error)`.
+- `ManifestAsset` (`Name`, `ManifestType`, `Length`, `Checksum`, `EncryptionKey`, `HashName`, `URL`).
+- `AssetDownloader`: `NewAssetDownloader(opts...)` with `WithResourceURL`, `WithManifestDBPath`, `WithDownloadHTTPClient`, `WithDownloadUserAgent`, `WithAssetEndpointOverrides`, `WithMaxDownloadBytes`.
+- Methods: `ResolveAsset(ctx, name)`, `DownloadAsset(ctx, asset)`, `DownloadAssetToFile(ctx, asset, dstPath)`, `DownloadByName(ctx, name)`, `DownloadByNameToFile(ctx, name, dstPath)`.
+
 ---
 
 ## Protocol & Cryptography Details
@@ -82,9 +94,10 @@
 ## Dependencies & Consumers
 
 - **Internal dependencies**: [internal/savedata](../savedata/README.md)
-- **External dependencies**: `github.com/google/uuid`, `github.com/vmihailenco/msgpack/v5`
+- **External dependencies**: `github.com/google/uuid`, `github.com/vmihailenco/msgpack/v5`, `modernc.org/sqlite`
 - **Consumed by**:
-  - [internal/masterdb](../masterdb/README.md) — Calls `tool/get_pre_download_resource_version`.
+  - [internal/masterdb](../masterdb/README.md) — Calls `tool/get_pre_download_resource_version` and forwards `CalHName`.
+  - [internal/umabundle](../umabundle/README.md) — Resolves Windows manifest entries and downloads raw bundles via `AssetDownloader`.
   - [cmd/bot/main.go](../../cmd/bot/main.go) — Initializes the API client at startup.
 - **Module index**: [internal/README.md](../README.md)
 

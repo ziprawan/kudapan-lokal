@@ -711,3 +711,44 @@ func TestLocalManifestDBCopySizeBreakdown(t *testing.T) {
 		t.Logf("  manifest_type_sizes rows=%d", len(bd.Types))
 	}
 }
+
+func TestGetEntryByName(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "manifest.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	_, err = st.db.Exec(`
+		INSERT INTO manifest_entries (
+			name, manifest_type, dependencies,
+			bundle_group_windows, length_windows, checksum_windows, asset_kind_windows, encryption_key_windows
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		"story/data/09/0001/storytimeline_090001001", "story", "dep/a",
+		2, 12345, -7190844285056306615, 0, -5104767304539619447,
+	)
+	if err != nil {
+		t.Fatalf("insert test entry: %v", err)
+	}
+
+	got, ok, err := st.GetEntryByName(context.Background(), "story/data/09/0001/storytimeline_090001001")
+	if err != nil {
+		t.Fatalf("GetEntryByName: %v", err)
+	}
+	if !ok {
+		t.Fatalf("expected entry to be found")
+	}
+	encKeySigned := int64(-5104767304539619447)
+	if got.ManifestType != "story" || got.Windows == nil || got.Windows.Length != 12345 || got.Windows.EncryptionKey != uint64(encKeySigned) {
+		t.Fatalf("unexpected entry: %+v (win=%+v)", got, got.Windows)
+	}
+
+	_, ok, err = st.GetEntryByName(context.Background(), "story/does_not_exist")
+	if err != nil {
+		t.Fatalf("GetEntryByName(missing): %v", err)
+	}
+	if ok {
+		t.Fatalf("expected missing entry to return ok=false")
+	}
+}

@@ -2,7 +2,7 @@
 
 ## Summary
 
-The `internal/` directory houses the 11 private Go packages of the `kudapan_lokal` module (`go 1.27.4`). Together, these packages implement the Uma Musume: Pretty Derby (Global) update watcher, CDN asset manifest indexer, `master.mdb` SQLite differ, multi-platform app version monitor, and Telegram/Discord notification and webhook services orchestrated by [cmd/bot/main.go](../cmd/bot/main.go).
+The `internal/` directory houses the 13 private Go packages of the `kudapan_lokal` module (`go 1.27.4`). Together, these packages implement the Uma Musume: Pretty Derby (Global) update watcher, CDN asset manifest indexer, UnityFS asset parser, pre-decrypted bundle cache loader, `master.mdb` SQLite differ, multi-platform app version monitor, and Telegram/Discord notification and webhook services orchestrated by [cmd/bot/main.go](../cmd/bot/main.go).
 
 ---
 
@@ -18,7 +18,9 @@ The `internal/` directory houses the 11 private Go packages of the `kudapan_loka
 | [mdbdiff](./mdbdiff/README.md) | Read-only SQLite differ for `master.mdb` snapshots plus enriched event diffs and Champions Meeting round queries | Read-only `master.mdb` SQLite files | *(none)* |
 | [notify](./notify/README.md) | Formats `master.mdb` diffs and app updates into Telegram HTML and sends via Bot API with 4096-rune chunking | Telegram Bot API | `appver`, `mdbdiff` |
 | [savedata](./savedata/README.md) | Thread-safe atomic JSON store for client identity and version headers (`APP-VER`, `RES-VER`, `ViewerID`, `UDID`) | JSON `savedata.json` | *(none)* |
-| [umaclient](./umaclient/README.md) | Uma Musume Global API wire framing, AES-256-CBC/PKCS#7 crypto, salted MD5 SID, MessagePack, and HTTP client | `api.games.umamusume.com` | `savedata` |
+| [umabundle](./umabundle/README.md) | Uma Musume `EncryptionKey` AssetBundle XOR decryptor and automatic pre-decrypted bundle cache loader | `DOWNLOAD_BUNDLE_PATH` (`data/en/dat/`), `MANIFEST_DB_PATH` | `umaclient`, `unityfs` |
+| [umaclient](./umaclient/README.md) | Uma Musume Global API wire framing, AES-256-CBC/PKCS#7 crypto, salted MD5 SID, MessagePack, HTTP client, `CalHName`, and manifest-name CDN downloader | `api.games.umamusume.com`, Akamai CDN, SQLite `manifest.db` | `savedata` |
+| [unityfs](./unityfs/README.md) | Pure-Go, game-agnostic UnityFS container, `SerializedFile`, and TypeTree object parser (`None`, `LZ4`, `LZ4HC`, `LZMA`) | *(pure Go / LZ4 + LZMA)* | *(none)* |
 | [watcher](./watcher/README.md) | Coordinates the hourly aligned polling loop, baseline `master.mdb` promotion, `state.json` persistence, and dispatch | JSON `data/state.json`, baseline `data/master.mdb` | `appver`, `manifestdb`, `masterdb`, `mdbdiff`, `notify`, `savedata` |
 | [webhook](./webhook/README.md) | HTTP server exposing health checks, Telegram webhooks, and Ed25519-verified Discord HTTP Interactions | HTTP listener (`WEBHOOK_LISTEN_ADDR`) | *(none)* |
 
@@ -37,6 +39,8 @@ flowchart TD
     ManifestDB["internal/manifestdb"]
     MasterDB["internal/masterdb"]
     AppVer["internal/appver"]
+    UmaBundle["internal/umabundle"]
+    UnityFS["internal/unityfs"]
     UmaClient["internal/umaclient"]
     BSV["internal/bsv"]
     SaveData["internal/savedata"]
@@ -73,6 +77,8 @@ flowchart TD
     MasterDB --> UmaClient
     MasterDB --> SaveData
     UmaClient --> SaveData
+    UmaBundle --> UmaClient
+    UmaBundle --> UnityFS
 ```
 
 ---
@@ -92,13 +98,15 @@ flowchart TD
 ### Layer 1: Protocol & Storage Foundations
 
 - **[savedata](./savedata/README.md)** — Manages persistent Uma Musume client session metadata (`app_ver`, `res_ver`, `viewer_id`, and canonical UUIDv4 `udid`) in `savedata.json` with thread-safe, atomic writes.
-- **[umaclient](./umaclient/README.md)** — Implements the Uma Musume Global API binary request/response envelope, salted MD5 SID derivation, AES-256-CBC/PKCS#7 encryption, MessagePack marshaling, and HTTP client.
+- **[umaclient](./umaclient/README.md)** — Implements the Uma Musume Global API binary request/response envelope, salted MD5 SID derivation, AES-256-CBC/PKCS#7 encryption, MessagePack marshaling, HTTP client, `CalHName` hashing, and manifest-name Windows CDN asset downloader.
 - **[bsv](./bsv/README.md)** — Zero-dependency parser, streaming reader, and strict reflection-based struct mapper for Cygames Binary Separated Values (`0xBF 0x11`) manifest payloads.
+- **[unityfs](./unityfs/README.md)** — Pure-Go, game-agnostic UnityFS container, `SerializedFile`, and TypeTree object parser with `None`, `LZ4`, `LZ4HC`, and `LZMA` decompression plus lightweight helpers (`AssetBundle`, `TextAsset`, `PPtr`, `StreamingInfo`, `MonoBehaviourHeader`).
 
 ### Layer 2: Upstream Ingestion & Indexing
 
 - **[masterdb](./masterdb/README.md)** — Queries `tool/get_pre_download_resource_version`, traverses `root -> platform -> master` CDN manifests using SHA-1/Base32 hashnames (`CalHName`), and downloads/LZ4-decompresses `master.mdb`.
-- **[manifestdb](./manifestdb/README.md)** — Maintains an unencrypted SQLite v2 index (`data/manifest.db`) of `Windows`, `Android`, and `iOS` manifests with incremental checkpoint skipping and transitive dependency download-size breakdowns.
+- **[manifestdb](./manifestdb/README.md)** — Maintains an unencrypted SQLite v2 index (`data/manifest.db`) of `Windows`, `Android`, and `iOS` manifests with incremental checkpoint skipping, name/category lookups, and transitive dependency download-size breakdowns.
+- **[umabundle](./umabundle/README.md)** — Implements Uma Musume's `EncryptionKey` AssetBundle XOR decryption and an automatic pre-decrypted bundle cache loader (`DOWNLOAD_BUNDLE_PATH`) that downloads missing files via `umaclient` and parses them with `unityfs`.
 - **[appver](./appver/README.md)** — Concurrently queries SteamCMD, Google Play HTML, and Apple iTunes Lookup to detect new Umamusume Global client releases and compare numeric semantic versions.
 
 ### Layer 3: Diff Analysis & Formatting
