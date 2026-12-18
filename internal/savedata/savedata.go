@@ -39,6 +39,15 @@ type Store struct {
 	data Data
 }
 
+// NewMemory constructs an in-memory Store backed by no file on disk.
+// Missing fields are initialized with defaults and a new UUIDv4 UDID.
+func NewMemory(d Data) (*Store, error) {
+	if _, err := normalizeAndValidate(&d); err != nil {
+		return nil, err
+	}
+	return &Store{data: d}, nil
+}
+
 // LoadOrInit loads savedata from path (or DefaultFilePath when path is empty).
 // Missing files or missing fields are initialized with defaults and a new UUIDv4
 // UDID, then written atomically to disk.
@@ -94,6 +103,7 @@ func (s *Store) Data() Data {
 }
 
 // Save writes the current store state atomically to disk.
+// For in-memory stores created with NewMemory, Save validates the data without writing to disk.
 func (s *Store) Save() error {
 	s.mu.RLock()
 	d := s.data
@@ -102,11 +112,14 @@ func (s *Store) Save() error {
 	if _, err := normalizeAndValidate(&d); err != nil {
 		return fmt.Errorf("validate savedata: %w", err)
 	}
+	if s.path == "" {
+		return nil
+	}
 	return writeJSONAtomic(s.path, d)
 }
 
 // Update mutates a copy of the stored data, validates it, persists it
-// atomically to disk, and commits the update in memory only on success.
+// atomically to disk (when backed by a file), and commits the update in memory only on success.
 func (s *Store) Update(fn func(*Data) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -118,8 +131,10 @@ func (s *Store) Update(fn func(*Data) error) error {
 	if _, err := normalizeAndValidate(&next); err != nil {
 		return fmt.Errorf("validate updated savedata: %w", err)
 	}
-	if err := writeJSONAtomic(s.path, next); err != nil {
-		return err
+	if s.path != "" {
+		if err := writeJSONAtomic(s.path, next); err != nil {
+			return err
+		}
 	}
 	s.data = next
 	return nil

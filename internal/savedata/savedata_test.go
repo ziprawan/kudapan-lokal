@@ -122,3 +122,52 @@ func TestStoreUpdateAtomic(t *testing.T) {
 		t.Errorf("UDID mutated on failed Update(): got %q, want %q", got, orig.UDID)
 	}
 }
+
+func TestNewMemoryNoDiskWrite(t *testing.T) {
+	dir := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd() error = %v", err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatalf("Chdir(%q) error = %v", dir, err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	store, err := NewMemory(Data{})
+	if err != nil {
+		t.Fatalf("NewMemory() error = %v", err)
+	}
+	if store.Path() != "" {
+		t.Errorf("Path() = %q, want empty", store.Path())
+	}
+	d := store.Data()
+	if d.AppVer != DefaultAppVer || d.ResVer != DefaultResVer || d.ViewerID != DefaultViewerID {
+		t.Errorf("unexpected default data: %+v", d)
+	}
+	parsed, err := uuid.Parse(d.UDID)
+	if err != nil || parsed.Version() != 4 {
+		t.Errorf("UDID = %q, want valid UUIDv4 (err=%v)", d.UDID, err)
+	}
+
+	if err := store.Update(func(d *Data) error {
+		d.ResVer = "10009999"
+		return nil
+	}); err != nil {
+		t.Fatalf("Update() error = %v", err)
+	}
+	if err := store.Save(); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+	if got := store.Data().ResVer; got != "10009999" {
+		t.Errorf("ResVer = %q, want 10009999", got)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir() error = %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("expected zero files written to disk, found %d", len(entries))
+	}
+}

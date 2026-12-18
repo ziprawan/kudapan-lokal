@@ -752,3 +752,123 @@ func TestGetEntryByName(t *testing.T) {
 		t.Fatalf("expected missing entry to return ok=false")
 	}
 }
+
+func TestSelectPresetEntriesAndLoadFromDB(t *testing.T) {
+	if p, err := ParseDownloadPreset(""); err != nil || p != PresetFirstLogin {
+		t.Fatalf("ParseDownloadPreset(empty) = (%q, %v), want (%q, nil)", p, err, PresetFirstLogin)
+	}
+	if p, err := ParseDownloadPreset("first-login"); err != nil || p != PresetFirstLogin {
+		t.Fatalf("ParseDownloadPreset(first-login) = (%q, %v)", p, err)
+	}
+	if p, err := ParseDownloadPreset("full"); err != nil || p != PresetFull {
+		t.Fatalf("ParseDownloadPreset(full) = (%q, %v)", p, err)
+	}
+	if _, err := ParseDownloadPreset("invalid"); err == nil {
+		t.Fatalf("expected error for invalid preset")
+	}
+	if plat, err := NormalizePlatform("android"); err != nil || plat != PlatformAndroid {
+		t.Fatalf("NormalizePlatform(android) = (%q, %v)", plat, err)
+	}
+	if _, err := NormalizePlatform("linux"); err == nil {
+		t.Fatalf("expected error for unknown platform")
+	}
+
+	// Build a multi-platform test manifest DB with transitive dependencies, master,
+	// optional non-login assets, and excluded (DeleteOnLogin / DelayRelease) assets.
+	masterCP := masterdb.ManifestEntry{Name: "master", Length: 10, Checksum: 1}
+	storyCP := masterdb.ManifestEntry{Name: "story", Length: 20, Checksum: 2}
+	soundCP := masterdb.ManifestEntry{Name: "sound", Length: 30, Checksum: 3}
+	hMaster := masterdb.CalHName(masterCP.Checksum, masterCP.Length, masterCP.Name)
+	hStory := masterdb.CalHName(storyCP.Checksum, storyCP.Length, storyCP.Name)
+	hSound := masterdb.CalHName(soundCP.Checksum, soundCP.Length, soundCP.Name)
+
+	src := &fakeManifestSource{
+		platformEntries: map[string][]masterdb.ManifestEntry{
+			PlatformWindows: {masterCP, storyCP, soundCP},
+			PlatformAndroid: {masterCP, storyCP, soundCP},
+			PlatformIOS:     {masterCP, storyCP, soundCP},
+		},
+		subManifests: map[string][]masterdb.ManifestEntry{
+			hMaster: {
+				{Name: "master.mdb.lz4", BundleGroup: 0, Length: 500, Checksum: 101},
+			},
+			hStory: {
+				{Name: "story/login_root", Dependencies: "sound/dep1;story/excluded_dep", BundleGroup: GroupDownloadLogin, Length: 1000, Checksum: 102},
+				{Name: "story/excluded_dep", BundleGroup: GroupDeleteOnLogin, Length: 2000, Checksum: 103},
+				{Name: "story/delay_only", BundleGroup: GroupDelayRelease | GroupDownloadLogin, Length: 3000, Checksum: 104},
+				{Name: "story/optional", BundleGroup: 0, Length: 4000, Checksum: 105},
+			},
+			hSound: {
+				{Name: "sound/dep1", Dependencies: "sound/dep2", BundleGroup: 0, Length: 600, Checksum: 106},
+				{Name: "sound/dep2", BundleGroup: 0, Length: 700, Checksum: 107},
+				{Name: "sound/extra", BundleGroup: 0, Length: 800, Checksum: 108},
+			},
+		},
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "manifest.db")
+	syncRes, err := Sync(context.Background(), dbPath, &masterdb.ResourceVersionInfo{ResourceVersion: "10009000"}, src)
+	if err != nil {
+		t.Fatalf("Sync() error = %v", err)
+	}
+
+	// Verify LoadPlatformPresetFromDB matches SizeBreakdown for Android first-login & full.
+	resVer, firstEntries, err := LoadPlatformPresetFromDB(context.Background(), dbPath, "android", PresetFirstLogin)
+	if err != nil {
+		t.Fatalf("LoadPlatformPresetFromDB(first-login) error = %v", err)
+	}
+	if resVer != "10009000" {
+		t.Errorf("resVer = %q, want 10009000", resVer)
+	}
+	wantFirstSummary, ok := FindSummaryForPlatform(syncRes.SizeBreakdown.Summary, PlatformAndroid, CategoryFirstTimeDownload)
+	if !ok {
+		t.Fatal("missing Android first_time_download summary")
+	}
+	var firstBytes int64
+	gotNames := make(map[string]bool)
+	for _, e := range firstEntries {
+		firstBytes += e.Length
+		gotNames[e.Name] = true
+		if len(e.HashName) != 32 {
+			t.Errorf("entry %q has unexpected HashName %q", e.Name, e.HashName)
+		}
+	}
+	if len(firstEntries) != wantFirstSummary.FileCount || firstBytes != wantFirstSummary.TotalBytes {
+		t.Fatalf("first-login preset = (%d files, %d bytes), want (%d files, %d bytes)",
+			len(firstEntries), firstBytes, wantFirstSummary.FileCount, wantFirstSummary.TotalBytes)
+	}
+	for _, wantName := range []string{"master.mdb.lz4", "story/login_root", "sound/dep1", "sound/dep2"} {
+		if !gotNames[wantName] {
+			t.Errorf("expected %q in first-login preset", wantName)
+		}
+	}
+	for _, excluded := range []string{"story/excluded_dep", "story/delay_only", "story/optional", "sound/extra"} {
+		if gotNames[excluded] {
+			t.Errorf("did not expect %q in first-login preset", excluded)
+		}
+	}
+
+	_, fullEntries, err := LoadPlatformPresetFromDB(context.Background(), dbPath, "Android", PresetFull)
+	if err != nil {
+		t.Fatalf("LoadPlatformPresetFromDB(full) error = %v", err)
+	}
+	wantFullSummary, ok := FindSummaryForPlatform(syncRes.SizeBreakdown.Summary, PlatformAndroid, CategoryFullDownload)
+	if !ok {
+		t.Fatal("missing Android full_download summary")
+	}
+	var fullBytes int64
+	for _, e := range fullEntries {
+		fullBytes += e.Length
+	}
+	if len(fullEntries) != wantFullSummary.FileCount || fullBytes != wantFullSummary.TotalBytes {
+		t.Fatalf("full preset = (%d files, %d bytes), want (%d files, %d bytes)",
+			len(fullEntries), fullBytes, wantFullSummary.FileCount, wantFullSummary.TotalBytes)
+	}
+
+	// Verify deduplication by HashName in SelectPresetEntries.
+	dup := PlatformAssetEntry{Name: "story/dup", ManifestType: "story", BundleGroup: GroupDownloadLogin, Length: 123, Checksum: 456}
+	deduped := SelectPresetEntries([]PlatformAssetEntry{dup, dup}, PresetFirstLogin)
+	if len(deduped) != 1 {
+		t.Fatalf("expected duplicate entries to deduplicate to 1, got %d", len(deduped))
+	}
+}

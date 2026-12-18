@@ -234,3 +234,61 @@ func TestAssetDownloaderResolveAndDownload(t *testing.T) {
 		t.Errorf("expected length mismatch error")
 	}
 }
+
+func TestAssetEndpointAndBuildURLForPlatform(t *testing.T) {
+	const hash = "AAAAQ67ZC3K6XAJ65CTTC2UO76HRBMIF"
+	cases := []struct {
+		platform     string
+		manifestType string
+		wantEP       string
+		wantOK       bool
+	}{
+		{"Android", "story", "/Android/assetbundles", true},
+		{"android", "_3d_cutt", "/Android/assetbundles", true},
+		{"Windows", "story", "/Windows/assetbundles", true},
+		{"iOS", "chara", "/iOS/assetbundles", true},
+		{"ios", "uianimation", "/iOS/assetbundles", true},
+		{"Android", "sound", "/Generic", true},
+		{"Android", "movie", "/Generic", true},
+		{"Android", "font", "/Generic", true},
+		{"Android", "master", "/Generic", true},
+		{"Android", "manifest", "/Manifest", true},
+		{"Android", "nonexistent_cat", "", false},
+		{"Switch", "story", "", false},
+	}
+
+	for _, tc := range cases {
+		got, ok := AssetEndpointForPlatform(tc.platform, tc.manifestType)
+		if ok != tc.wantOK || got != tc.wantEP {
+			t.Errorf("AssetEndpointForPlatform(%q, %q) = (%q, %v), want (%q, %v)",
+				tc.platform, tc.manifestType, got, ok, tc.wantEP, tc.wantOK)
+		}
+	}
+
+	gotURL, err := BuildAssetURLForPlatform("https://assets-umamusume-en.akamaized.net/dl/vertical/", "android", "story", hash)
+	if err != nil {
+		t.Fatalf("BuildAssetURLForPlatform(android, story) error = %v", err)
+	}
+	wantURL := "https://assets-umamusume-en.akamaized.net/dl/vertical/resources/Android/assetbundles/AA/" + hash
+	if gotURL != wantURL {
+		t.Errorf("BuildAssetURLForPlatform = %q, want %q", gotURL, wantURL)
+	}
+
+	gotGeneric, err := BuildAssetURLForPlatform("", "Android", "sound", hash)
+	if err != nil {
+		t.Fatalf("BuildAssetURLForPlatform(Android, sound) error = %v", err)
+	}
+	wantGeneric := DefaultResourceURL + "/resources/Generic/AA/" + hash
+	if gotGeneric != wantGeneric {
+		t.Errorf("BuildAssetURLForPlatform(sound) = %q, want %q", gotGeneric, wantGeneric)
+	}
+
+	if _, err := BuildAssetURLForPlatform("", "Android", "unknown_type", hash); !errors.Is(err, ErrUnknownManifestType) {
+		t.Errorf("expected ErrUnknownManifestType, got %v", err)
+	}
+
+	customURL, err := BuildAssetURLWithEndpoint(DefaultResourceURL, "/Android/assetbundles", hash)
+	if err != nil || customURL != wantURL {
+		t.Errorf("BuildAssetURLWithEndpoint = (%q, %v), want (%q, nil)", customURL, err, wantURL)
+	}
+}

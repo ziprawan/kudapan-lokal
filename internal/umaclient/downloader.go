@@ -80,14 +80,44 @@ var defaultAssetEndpoints = map[string]string{
 	"uianimation":    "/Windows/assetbundles",
 }
 
-// AssetEndpoint returns the CDN endpoint sub-path (e.g. "/Windows/assetbundles",
+func canonicalAssetPlatform(platform string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "windows":
+		return "Windows", true
+	case "android":
+		return "Android", true
+	case "ios":
+		return "iOS", true
+	default:
+		return "", false
+	}
+}
+
+// AssetEndpoint returns the Windows CDN endpoint sub-path (e.g. "/Windows/assetbundles",
 // "/Generic", "/Manifest") for manifestType.
 func AssetEndpoint(manifestType string) (string, bool) {
 	ep, ok := defaultAssetEndpoints[strings.TrimSpace(manifestType)]
 	return ep, ok
 }
 
-// BuildAssetURL constructs the CDN download URL for a manifest asset:
+// AssetEndpointForPlatform returns the CDN endpoint sub-path for platform
+// ("Windows", "Android", or "iOS") and manifestType.
+func AssetEndpointForPlatform(platform, manifestType string) (string, bool) {
+	ep, ok := defaultAssetEndpoints[strings.TrimSpace(manifestType)]
+	if !ok {
+		return "", false
+	}
+	if ep == "/Generic" || ep == "/Manifest" {
+		return ep, true
+	}
+	canon, valid := canonicalAssetPlatform(platform)
+	if !valid {
+		return "", false
+	}
+	return "/" + canon + "/assetbundles", true
+}
+
+// BuildAssetURL constructs the Windows CDN download URL for a manifest asset:
 // <resourceURL>/resources/<endpoint>/<hash[:2]>/<hash>.
 func BuildAssetURL(resourceURL, manifestType, hashName string) (string, error) {
 	ep, ok := AssetEndpoint(manifestType)
@@ -95,6 +125,22 @@ func BuildAssetURL(resourceURL, manifestType, hashName string) (string, error) {
 		return "", fmt.Errorf("%w: %q", ErrUnknownManifestType, manifestType)
 	}
 	return buildAssetURLWithEndpoint(resourceURL, ep, hashName)
+}
+
+// BuildAssetURLForPlatform constructs the platform-specific CDN download URL
+// for a manifest asset: <resourceURL>/resources/<endpoint>/<hash[:2]>/<hash>.
+func BuildAssetURLForPlatform(resourceURL, platform, manifestType, hashName string) (string, error) {
+	ep, ok := AssetEndpointForPlatform(platform, manifestType)
+	if !ok {
+		return "", fmt.Errorf("%w: platform=%q manifest_type=%q", ErrUnknownManifestType, platform, manifestType)
+	}
+	return buildAssetURLWithEndpoint(resourceURL, ep, hashName)
+}
+
+// BuildAssetURLWithEndpoint constructs a CDN download URL using an explicit endpoint sub-path
+// (e.g. "/Android/assetbundles", "/Generic", "/Manifest").
+func BuildAssetURLWithEndpoint(resourceURL, endpoint, hashName string) (string, error) {
+	return buildAssetURLWithEndpoint(resourceURL, endpoint, hashName)
 }
 
 func buildAssetURLWithEndpoint(resourceURL, endpoint, hashName string) (string, error) {
