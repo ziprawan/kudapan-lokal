@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -17,10 +18,14 @@ import (
 	"testing"
 	"time"
 
+	_ "modernc.org/sqlite"
+
+	"kudapan_lokal/internal/appdb"
+	"kudapan_lokal/internal/appver"
 	"kudapan_lokal/internal/discordbot"
 	"kudapan_lokal/internal/manifestdb"
 	"kudapan_lokal/internal/savedata"
-	"kudapan_lokal/internal/watcher"
+	"kudapan_lokal/internal/server"
 	"kudapan_lokal/internal/webhook"
 )
 
@@ -135,6 +140,126 @@ func TestSetupLogger(t *testing.T) {
 	}
 }
 
+func TestMigrateLegacyDataWALSafeAndSavedataMerge(t *testing.T) {
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	// 1. Legacy root savedata.json
+	legacySavePath := filepath.Join(root, "savedata.json")
+	if err := os.WriteFile(legacySavePath, []byte(`{"app_ver":"1.36.0","res_ver":"10008810","viewer_id":"0","udid":"795da39f-b7c7-4719-98f7-26c2faa8ec72"}`), 0o600); err != nil {
+		t.Fatalf("write legacy savedata.json: %v", err)
+	}
+
+	// 2. Legacy flat data/state.json
+	flatStatePath := filepath.Join(dataDir, "state.json")
+	if err := os.WriteFile(flatStatePath, []byte(`{"last_res_ver":"10008810","app_versions":{"Android":{"version":"1.36.0","updated_at":1795511878}}}`), 0o600); err != nil {
+		t.Fatalf("write legacy state.json: %v", err)
+	}
+
+	// 3. Legacy data/master.mdb
+	if err := os.WriteFile(filepath.Join(dataDir, "master.mdb"), []byte("SQLite format 3\x00dummy"), 0o644); err != nil {
+		t.Fatalf("write legacy master.mdb: %v", err)
+	}
+
+	// 4. Legacy WAL-mode data/manifest.db
+	legacyManifest := filepath.Join(dataDir, "manifest.db")
+	mdb, err := sql.Open("sqlite", legacyManifest)
+	if err != nil {
+		t.Fatalf("open legacy manifest.db: %v", err)
+	}
+	for _, stmt := range []string{
+		`PRAGMA journal_mode = WAL`,
+		`CREATE TABLE manifest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+		`INSERT INTO manifest_meta VALUES ('resource_version', '10008810')`,
+	} {
+		if _, err := mdb.Exec(stmt); err != nil {
+			t.Fatalf("seed legacy manifest.db: %v", err)
+		}
+	}
+	_ = mdb.Close()
+
+	// 5. Legacy v1 WAL-mode data/discord.db
+	legacyDiscord := filepath.Join(dataDir, "discord.db")
+	ddb, err := sql.Open("sqlite", legacyDiscord)
+	if err != nil {
+		t.Fatalf("open legacy discord.db: %v", err)
+	}
+	for _, stmt := range []string{
+		`PRAGMA journal_mode = WAL`,
+		`CREATE TABLE discord_guilds (guild_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, role_id TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL)`,
+		`CREATE TABLE discord_resource_guilds (guild_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, role_id TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL)`,
+		`CREATE TABLE event_tracker (event_type TEXT PRIMARY KEY, last_notified_id INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
+		`INSERT INTO discord_guilds VALUES ('g1', 'ch1', 'r1', 1700000001)`,
+		`INSERT INTO event_tracker VALUES ('champions_meeting', 77, 1700000002)`,
+	} {
+		if _, err := ddb.Exec(stmt); err != nil {
+			t.Fatalf("seed legacy discord.db: %v", err)
+		}
+	}
+	_ = ddb.Close()
+
+	paths := server.NewPaths(dataDir)
+	if err := migrateLegacyData(paths, legacySavePath, log.New(io.Discard, "", 0)); err != nil {
+		t.Fatalf("migrateLegacyData(1) error = %v", err)
+	}
+
+	// Verify legacy savedata.json removed & merged into nested state.json.
+	if pathExists(legacySavePath) {
+		t.Fatalf("expected legacy %q to be removed after merge", legacySavePath)
+	}
+	sf, err := savedata.LoadOrInitState(paths.State)
+	if err != nil {
+		t.Fatalf("LoadOrInitState() after migration: %v", err)
+	}
+	en := sf.ServerState(server.EN)
+	if en.Client.UDID != "795da39f-b7c7-4719-98f7-26c2faa8ec72" || en.Client.AppVer != "1.36.0" || en.LastResVer != "10008810" || en.AppVersions["Android"].Version != "1.36.0" {
+		t.Fatalf("unexpected merged EN state: %+v", en)
+	}
+
+	// Verify master.mdb and manifest.db moved to data/en/.
+	if !pathExists(paths.MasterDB(server.EN)) || pathExists(filepath.Join(dataDir, "master.mdb")) {
+		t.Fatalf("master.mdb was not moved to %q", paths.MasterDB(server.EN))
+	}
+	if !pathExists(paths.ManifestDB(server.EN)) || pathExists(legacyManifest) {
+		t.Fatalf("manifest.db was not moved to %q", paths.ManifestDB(server.EN))
+	}
+	mCheck, err := sql.Open("sqlite", paths.ManifestDB(server.EN))
+	if err != nil {
+		t.Fatalf("open migrated manifest.db: %v", err)
+	}
+	var resVer string
+	if err := mCheck.QueryRow(`SELECT value FROM manifest_meta WHERE key = 'resource_version'`).Scan(&resVer); err != nil || resVer != "10008810" {
+		t.Fatalf("migrated manifest.db query = (%q, %v), want 10008810", resVer, err)
+	}
+	_ = mCheck.Close()
+
+	// Verify discord.db moved to app.db and upgrades cleanly via appdb.Open.
+	if !pathExists(paths.AppDB) || pathExists(legacyDiscord) {
+		t.Fatalf("discord.db was not moved to %q", paths.AppDB)
+	}
+	appStore, err := appdb.Open(paths.AppDB)
+	if err != nil {
+		t.Fatalf("appdb.Open(migrated app.db): %v", err)
+	}
+	defer appStore.Close()
+	guilds, err := appStore.ListDiscordEventGuilds(context.Background(), server.EN)
+	if err != nil || len(guilds) != 1 || guilds[0].GuildID != "g1" {
+		t.Fatalf("migrated discord guilds = (%+v, %v)", guilds, err)
+	}
+	cursor, ok, err := appStore.LastNotifiedID(context.Background(), server.EN, appdb.EventTypeChampionsMeeting)
+	if err != nil || !ok || cursor != 77 {
+		t.Fatalf("migrated cursor = (%d, %v, %v), want (77, true, nil)", cursor, ok, err)
+	}
+
+	// Running migration a second time must be a strict no-op.
+	if err := migrateLegacyData(paths, legacySavePath, log.New(io.Discard, "", 0)); err != nil {
+		t.Fatalf("migrateLegacyData(2) error = %v", err)
+	}
+}
+
 func TestWebhookEnvAndServerWiring(t *testing.T) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -181,7 +306,7 @@ func TestWebhookEnvAndServerWiring(t *testing.T) {
 	}
 
 	// Empty ListenAddr disables server creation cleanly.
-	disabledSrv, err := buildWebhookServer(webhookConfig{}, stdoutNotifier{}, nil, nil, "", nil, nil, log.New(io.Discard, "", 0))
+	disabledSrv, err := buildWebhookServer(webhookConfig{}, webhookDeps{Logger: log.New(io.Discard, "", 0)})
 	if err != nil || disabledSrv != nil {
 		t.Fatalf("expected (nil, nil) for disabled webhook server, got (%v, %v)", disabledSrv, err)
 	}
@@ -190,141 +315,99 @@ func TestWebhookEnvAndServerWiring(t *testing.T) {
 	if _, err := buildWebhookServer(webhookConfig{
 		ListenAddr:       "127.0.0.1:0",
 		DiscordPublicKey: "invalid-hex",
-	}, stdoutNotifier{}, nil, nil, "", nil, nil, log.New(io.Discard, "", 0)); err == nil {
+	}, webhookDeps{Logger: log.New(io.Discard, "", 0)}); err == nil {
 		t.Fatal("expected error for invalid DISCORD_PUBLIC_KEY")
 	}
 
-	// Valid wiring with empty DISCORD_PUBLIC_KEY serves /api/webhook/telegram and returns 503 on /api/webhook/discord.
-	noDiscordSrv, err := buildWebhookServer(webhookConfig{
-		ListenAddr:            "127.0.0.1:0",
-		TelegramWebhookSecret: cfg.TelegramWebhookSecret,
-	}, stdoutNotifier{}, nil, nil, "", nil, nil, log.New(io.Discard, "", 0))
+	// Full wiring with appdb.Store serves Telegram (/ping, /follow) and multi-server Discord commands.
+	appStore, err := appdb.Open(filepath.Join(dir, "app.db"))
 	if err != nil {
-		t.Fatalf("buildWebhookServer(no discord) error = %v", err)
+		t.Fatalf("appdb.Open() error = %v", err)
 	}
-	rec503 := httptest.NewRecorder()
-	noDiscordSrv.Handler().ServeHTTP(rec503, httptest.NewRequest(http.MethodPost, "/api/webhook/discord", strings.NewReader("{}")))
-	if rec503.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503 when DISCORD_PUBLIC_KEY omitted, got %d", rec503.Code)
-	}
-
-	// Full wiring with discordbot.Store serves /api/webhook/telegram, /api/webhook/discord, and /notify-event.
-	dcStore, err := discordbot.OpenStore(filepath.Join(dir, "discord.db"))
-	if err != nil {
-		t.Fatalf("discordbot.OpenStore() error = %v", err)
-	}
-	defer dcStore.Close()
+	defer appStore.Close()
 
 	startedAt := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
 	now := time.Date(2026, 11, 29, 11, 5, 30, 0, time.UTC)
 	statusProvider := func() discordbot.BotStatus {
 		return discordbot.BotStatus{
-			StartedAt:       startedAt,
-			ResourceVersion: "10008950",
-			AppVersion:      "1.36.0",
-			CheckInterval:   time.Hour,
-			ScheduleOffset:  60 * time.Second,
-			DownloadSizes: []manifestdb.DownloadSummary{
-				{Platform: manifestdb.PlatformWindows, Category: manifestdb.CategoryFirstTimeDownload, FileCount: 167795, TotalBytes: 15193433369},
-				{Platform: manifestdb.PlatformWindows, Category: manifestdb.CategoryFullDownload, FileCount: 187401, TotalBytes: 30850810232},
-				{Platform: manifestdb.PlatformWindows, Category: manifestdb.CategoryAllEntries, FileCount: 191029, TotalBytes: 35755399620},
-				{Platform: manifestdb.PlatformAndroid, Category: manifestdb.CategoryFirstTimeDownload, FileCount: 167787, TotalBytes: 14624363520},
-				{Platform: manifestdb.PlatformAndroid, Category: manifestdb.CategoryFullDownload, FileCount: 187390, TotalBytes: 29828547584},
-				{Platform: manifestdb.PlatformAndroid, Category: manifestdb.CategoryAllEntries, FileCount: 191017, TotalBytes: 34746286080},
-				{Platform: manifestdb.PlatformIOS, Category: manifestdb.CategoryFirstTimeDownload, FileCount: 167787, TotalBytes: 15096809472},
-				{Platform: manifestdb.PlatformIOS, Category: manifestdb.CategoryFullDownload, FileCount: 187390, TotalBytes: 30580167680},
-				{Platform: manifestdb.PlatformIOS, Category: manifestdb.CategoryAllEntries, FileCount: 191017, TotalBytes: 35540852736},
+			StartedAt:      startedAt,
+			CheckInterval:  time.Hour,
+			ScheduleOffset: 60 * time.Second,
+			Servers: []discordbot.ServerStatus{
+				{
+					Server:          server.EN,
+					Enabled:         true,
+					ResourceVersion: "10008950",
+					AppVersion:      "1.36.0",
+					DownloadSizes: []manifestdb.DownloadSummary{
+						{Platform: manifestdb.PlatformWindows, Category: manifestdb.CategoryFirstTimeDownload, FileCount: 167795, TotalBytes: 15193433369},
+						{Platform: manifestdb.PlatformWindows, Category: manifestdb.CategoryFullDownload, FileCount: 187401, TotalBytes: 30850810232},
+						{Platform: manifestdb.PlatformWindows, Category: manifestdb.CategoryAllEntries, FileCount: 191029, TotalBytes: 35755399620},
+					},
+				},
+				{
+					Server:          server.JP,
+					Enabled:         true,
+					ResourceVersion: "10021510:TXjBqNhXf4Q6",
+					AppVersion:      "2.33.2",
+					AppVerPinned:    true,
+					StoreAppVersion: "2.34.0",
+				},
 			},
 		}
 	}
 	tgRecorder := &recordingChatSender{}
 
-	fullSrv, err := buildWebhookServer(cfg, tgRecorder, dcStore, nil, "", statusProvider, func() time.Time { return now }, log.New(io.Discard, "", 0))
+	fullSrv, err := buildWebhookServer(cfg, webhookDeps{
+		AppStore: appStore,
+		TGSender: tgRecorder,
+		EnabledServers: map[server.ID]bool{
+			server.EN: true,
+			server.JP: true,
+		},
+		StatusProvider: statusProvider,
+		NowFn:          func() time.Time { return now },
+		Logger:         log.New(io.Discard, "", 0),
+	})
 	if err != nil {
 		t.Fatalf("buildWebhookServer(full) error = %v", err)
 	}
+
+	// Telegram /ping
 	tgReq := httptest.NewRequest(http.MethodPost, "/api/webhook/telegram", strings.NewReader(`{"update_id":1,"message":{"message_id":1,"chat":{"id":999,"type":"private"},"date":1700000000,"text":"/ping"}}`))
 	tgReq.Header.Set("X-Telegram-Bot-Api-Secret-Token", "flag-secret")
 	tgRec := httptest.NewRecorder()
 	fullSrv.Handler().ServeHTTP(tgRec, tgReq)
-	if tgRec.Code != http.StatusOK {
-		t.Fatalf("POST /api/webhook/telegram status = %d, want 200", tgRec.Code)
-	}
-	if len(tgRecorder.messages) != 1 || tgRecorder.messages[0].chatID != "999" {
-		t.Fatalf("expected 1 telegram /ping reply, got %+v", tgRecorder.messages)
+	if tgRec.Code != http.StatusOK || len(tgRecorder.messages) != 1 {
+		t.Fatalf("POST /api/webhook/telegram /ping status=%d msgs=%+v", tgRec.Code, tgRecorder.messages)
 	}
 	for _, want := range []string{
-		"<b>Pong!</b>", "1h 5m 30s", "10008950", "1.36.0", "2026-11-29 12:01:00 UTC",
-		"<b>Game Size</b> (First-time / Full / All)",
+		"<b>Pong!</b>", "1h 5m 30s", "<b>Global (EN)</b>", "10008950", "1.36.0",
+		"<b>Japan (JP)</b>", "10021510:TXjBqNhXf4Q6", "<code>2.33.2</code> (pinned; store: <code>2.34.0</code>)",
 		"Windows: <code>14.15 GB</code> / <code>28.73 GB</code> / <code>33.30 GB</code>",
-		"Android: <code>13.62 GB</code> / <code>27.78 GB</code> / <code>32.36 GB</code>",
-		"iOS: <code>14.06 GB</code> / <code>28.48 GB</code> / <code>33.10 GB</code>",
 	} {
 		if !strings.Contains(tgRecorder.messages[0].text, want) {
 			t.Errorf("telegram /ping reply missing %q;\ngot:\n%s", want, tgRecorder.messages[0].text)
 		}
 	}
-	if strings.Contains(tgRecorder.messages[0].text, "Remaining After First-time") {
-		t.Errorf("telegram /ping reply should omit Remaining After First-time;\ngot:\n%s", tgRecorder.messages[0].text)
+
+	// Telegram /follow jp
+	tgRecorder.messages = nil
+	followReq := httptest.NewRequest(http.MethodPost, "/api/webhook/telegram", strings.NewReader(`{"update_id":2,"message":{"message_id":2,"chat":{"id":999,"type":"private"},"from":{"id":999},"date":1700000001,"text":"/follow jp"}}`))
+	followReq.Header.Set("X-Telegram-Bot-Api-Secret-Token", "flag-secret")
+	followRec := httptest.NewRecorder()
+	fullSrv.Handler().ServeHTTP(followRec, followReq)
+	if followRec.Code != http.StatusOK {
+		t.Fatalf("POST /follow jp status=%d", followRec.Code)
+	}
+	followed, err := appStore.ListTelegramServersForChat(context.Background(), "999")
+	if err != nil || len(followed) != 1 || followed[0] != server.JP {
+		t.Fatalf("followed servers for chat 999 = (%v, %v), want [jp]", followed, err)
 	}
 
-	body := []byte(`{"type":1}`)
+	// Discord /notify-resource with server=jp
 	ts := "1700000000"
-	sig := hex.EncodeToString(ed25519.Sign(priv, append([]byte(ts), body...)))
-	dcReq := httptest.NewRequest(http.MethodPost, "/api/webhook/discord", bytes.NewReader(body))
-	dcReq.Header.Set("X-Signature-Ed25519", sig)
-	dcReq.Header.Set("X-Signature-Timestamp", ts)
-	dcRec := httptest.NewRecorder()
-	fullSrv.Handler().ServeHTTP(dcRec, dcReq)
-	if dcRec.Code != http.StatusOK || !strings.Contains(dcRec.Body.String(), `"type":1`) {
-		t.Fatalf("POST /api/webhook/discord status=%d body=%s", dcRec.Code, dcRec.Body.String())
-	}
-
-	pingBody := []byte(`{"id":"ix-ping","type":2,"data":{"id":"cmd-ping","name":"ping","type":1}}`)
-	pingSig := hex.EncodeToString(ed25519.Sign(priv, append([]byte(ts), pingBody...)))
-	pingReq := httptest.NewRequest(http.MethodPost, "/api/webhook/discord", bytes.NewReader(pingBody))
-	pingReq.Header.Set("X-Signature-Ed25519", pingSig)
-	pingReq.Header.Set("X-Signature-Timestamp", ts)
-	pingRec := httptest.NewRecorder()
-	fullSrv.Handler().ServeHTTP(pingRec, pingReq)
-	var pingResp webhook.DiscordInteractionResponse
-	if err := json.Unmarshal(pingRec.Body.Bytes(), &pingResp); err != nil {
-		t.Fatalf("unmarshal /ping response: %v (body=%s)", err, pingRec.Body.String())
-	}
-	if pingRec.Code != http.StatusOK || pingResp.Data == nil {
-		t.Fatalf("POST /ping status=%d body=%s", pingRec.Code, pingRec.Body.String())
-	}
-	for _, want := range []string{
-		"**Pong!**", "1h 5m 30s", "10008950", "1.36.0", "Next Check:",
-		"**Game Size** (First-time / Full / All)",
-		"Windows: `14.15 GB` / `28.73 GB` / `33.30 GB`",
-		"Android: `13.62 GB` / `27.78 GB` / `32.36 GB`",
-		"iOS: `14.06 GB` / `28.48 GB` / `33.10 GB`",
-	} {
-		if !strings.Contains(pingResp.Data.Content, want) {
-			t.Errorf("discord /ping reply missing %q;\ngot:\n%s", want, pingResp.Data.Content)
-		}
-	}
-	if strings.Contains(pingResp.Data.Content, "Remaining After First-time") {
-		t.Errorf("discord /ping reply should omit Remaining After First-time;\ngot:\n%s", pingResp.Data.Content)
-	}
-
-	notifyBody := []byte(`{"id":"ix1","type":2,"guild_id":"guild-1","member":{"permissions":"8"},"data":{"name":"notify-event","options":[{"name":"channel","type":7,"value":"chan-99"}]}}`)
-	notifySig := hex.EncodeToString(ed25519.Sign(priv, append([]byte(ts), notifyBody...)))
-	notifyReq := httptest.NewRequest(http.MethodPost, "/api/webhook/discord", bytes.NewReader(notifyBody))
-	notifyReq.Header.Set("X-Signature-Ed25519", notifySig)
-	notifyReq.Header.Set("X-Signature-Timestamp", ts)
-	notifyRec := httptest.NewRecorder()
-	fullSrv.Handler().ServeHTTP(notifyRec, notifyReq)
-	var notifyResp webhook.DiscordInteractionResponse
-	if err := json.Unmarshal(notifyRec.Body.Bytes(), &notifyResp); err != nil {
-		t.Fatalf("unmarshal /notify-event response: %v (body=%s)", err, notifyRec.Body.String())
-	}
-	if notifyRec.Code != http.StatusOK || notifyResp.Data == nil || !strings.Contains(notifyResp.Data.Content, "<#chan-99>") {
-		t.Fatalf("POST /notify-event status=%d body=%s", notifyRec.Code, notifyRec.Body.String())
-	}
-
-	resBody := []byte(`{"id":"ix2","type":2,"guild_id":"guild-1","member":{"permissions":"8"},"data":{"name":"notify-resource","options":[{"name":"channel","type":7,"value":"chan-100"}]}}`)
+	resBody := []byte(`{"id":"ix2","type":2,"guild_id":"guild-1","member":{"permissions":"8"},"data":{"name":"notify-resource","options":[{"name":"channel","type":7,"value":"chan-jp"},{"name":"server","type":3,"value":"jp"}]}}`)
 	resSig := hex.EncodeToString(ed25519.Sign(priv, append([]byte(ts), resBody...)))
 	resReq := httptest.NewRequest(http.MethodPost, "/api/webhook/discord", bytes.NewReader(resBody))
 	resReq.Header.Set("X-Signature-Ed25519", resSig)
@@ -333,10 +416,10 @@ func TestWebhookEnvAndServerWiring(t *testing.T) {
 	fullSrv.Handler().ServeHTTP(resRec, resReq)
 	var resResp webhook.DiscordInteractionResponse
 	if err := json.Unmarshal(resRec.Body.Bytes(), &resResp); err != nil {
-		t.Fatalf("unmarshal /notify-resource response: %v (body=%s)", err, resRec.Body.String())
+		t.Fatalf("unmarshal /notify-resource response: %v", err)
 	}
-	if resRec.Code != http.StatusOK || resResp.Data == nil || !strings.Contains(resResp.Data.Content, "<#chan-100>") {
-		t.Fatalf("POST /notify-resource status=%d body=%s", resRec.Code, resRec.Body.String())
+	if resRec.Code != http.StatusOK || resResp.Data == nil || !strings.Contains(resResp.Data.Content, "[JP]") || !strings.Contains(resResp.Data.Content, "<#chan-jp>") {
+		t.Fatalf("POST /notify-resource jp status=%d body=%s", resRec.Code, resRec.Body.String())
 	}
 }
 
@@ -361,98 +444,50 @@ func TestParseScheduleOffsetSeconds(t *testing.T) {
 			t.Errorf("parseScheduleOffsetSeconds(%q) = %s, want %s", tc.raw, got, tc.want)
 		}
 	}
-	if def, err := parseScheduleOffsetSeconds(""); err != nil || def != watcher.DefaultAlignmentOffset {
-		t.Fatalf("empty offset = (%s, %v), want (%s, nil)", def, err, watcher.DefaultAlignmentOffset)
-	}
-
 	for _, bad := range []string{"-1", "3600", "abc", "60s", "1.5"} {
 		if _, err := parseScheduleOffsetSeconds(bad); err == nil {
 			t.Errorf("parseScheduleOffsetSeconds(%q) expected error, got nil", bad)
 		}
 	}
-
-	dir := t.TempDir()
-	envPath := filepath.Join(dir, ".env")
-	if err := os.WriteFile(envPath, []byte("WATCHER_SCHEDULE_OFFSET_SECONDS=90\n"), 0o600); err != nil {
-		t.Fatalf("WriteFile() error = %v", err)
-	}
-	t.Setenv("WATCHER_SCHEDULE_OFFSET_SECONDS", "")
-	_ = os.Unsetenv("WATCHER_SCHEDULE_OFFSET_SECONDS")
-
-	loaded, err := loadDotEnv(envPath, true)
-	if err != nil || !loaded {
-		t.Fatalf("loadDotEnv() = (%v, %v), want (true, nil)", loaded, err)
-	}
-
-	fromEnv, err := parseScheduleOffsetSeconds(resolveFlagOrEnv("", "WATCHER_SCHEDULE_OFFSET_SECONDS"))
-	if err != nil || fromEnv != 90*time.Second {
-		t.Fatalf("offset from .env = (%s, %v), want (1m30s, nil)", fromEnv, err)
-	}
-
-	fromFlag, err := parseScheduleOffsetSeconds(resolveFlagOrEnv("0", "WATCHER_SCHEDULE_OFFSET_SECONDS"))
-	if err != nil || fromFlag != 0 {
-		t.Fatalf("offset from flag override = (%s, %v), want (0s, nil)", fromFlag, err)
-	}
 }
 
-func TestNewStatusProvider(t *testing.T) {
+func TestNewMultiServerStatusProvider(t *testing.T) {
 	dir := t.TempDir()
-	store, err := savedata.LoadOrInit(filepath.Join(dir, "savedata.json"))
+	sf, err := savedata.LoadOrInitState(filepath.Join(dir, "state.json"))
 	if err != nil {
-		t.Fatalf("LoadOrInit() error = %v", err)
+		t.Fatalf("LoadOrInitState: %v", err)
 	}
-	statePath := filepath.Join(dir, "state.json")
-	manifestDBPath := filepath.Join(dir, "manifest.db")
+	_ = sf.UpdateServerState(server.EN, func(st *savedata.ServerState) error {
+		st.LastResVer = "10009111"
+		return nil
+	})
+	_ = sf.UpdateServerState(server.JP, func(st *savedata.ServerState) error {
+		st.LastResVer = "10021599:TXjBqNhXf4Q6"
+		st.AppVersions = map[string]savedata.AppVersionState{
+			appver.PlatformAndroid: {Version: "2.34.0"},
+		}
+		return nil
+	})
+
 	startedAt := time.Date(2026, 11, 29, 9, 0, 0, 0, time.UTC)
+	provider := newMultiServerStatusProvider(statusConfig{
+		StartedAt:      startedAt,
+		StateFile:      sf,
+		EnabledServers: map[server.ID]bool{server.EN: true, server.JP: true},
+		JPPinnedAppVer: "2.33.2",
+		Interval:       time.Hour,
+		ScheduleOffset: 60 * time.Second,
+	})
 
-	provider := newStatusProvider(startedAt, store, statePath, manifestDBPath, time.Hour, 60*time.Second)
-
-	// Missing state.json falls back to savedata.Store ResVer.
-	st1 := provider()
-	if st1.ResourceVersion != savedata.DefaultResVer || st1.AppVersion != savedata.DefaultAppVer || !st1.StartedAt.Equal(startedAt) {
-		t.Fatalf("unexpected initial status from savedata fallback: %+v", st1)
+	st := provider()
+	if len(st.Servers) != 2 {
+		t.Fatalf("len(Servers) = %d, want 2", len(st.Servers))
 	}
-
-	// Empty LastResVer in state.json also falls back to savedata.Store ResVer.
-	if err := watcher.SaveStateAtomic(statePath, watcher.State{PendingOldResVer: "10008810"}); err != nil {
-		t.Fatalf("SaveStateAtomic(empty) error = %v", err)
+	if st.Servers[0].Server != server.EN || st.Servers[0].ResourceVersion != "10009111" || st.Servers[0].AppVersion != savedata.DefaultAppVer {
+		t.Fatalf("unexpected EN status: %+v", st.Servers[0])
 	}
-	st2 := provider()
-	if st2.ResourceVersion != savedata.DefaultResVer {
-		t.Fatalf("expected fallback to savedata ResVer when state.LastResVer is empty, got %q", st2.ResourceVersion)
-	}
-
-	// Non-empty LastResVer in state.json takes precedence and reflects live updates.
-	if err := watcher.SaveStateAtomic(statePath, watcher.State{LastResVer: "10009111"}); err != nil {
-		t.Fatalf("SaveStateAtomic(updated) error = %v", err)
-	}
-	st3 := provider()
-	if st3.ResourceVersion != "10009111" {
-		t.Fatalf("expected state.LastResVer precedence 10009111, got %q", st3.ResourceVersion)
-	}
-}
-
-func TestManifestDBPathResolution(t *testing.T) {
-	dir := t.TempDir()
-	envPath := filepath.Join(dir, ".env")
-	if err := os.WriteFile(envPath, []byte("MANIFEST_DB_PATH=custom/manifest.sqlite\n"), 0o600); err != nil {
-		t.Fatalf("WriteFile() error = %v", err)
-	}
-	t.Setenv("MANIFEST_DB_PATH", "")
-	_ = os.Unsetenv("MANIFEST_DB_PATH")
-
-	if got := resolveFlagOrEnv("", "MANIFEST_DB_PATH"); got != "" {
-		t.Fatalf("unset MANIFEST_DB_PATH = %q, want empty (falls back to %q)", got, manifestdb.DefaultDBPath)
-	}
-
-	loaded, err := loadDotEnv(envPath, true)
-	if err != nil || !loaded {
-		t.Fatalf("loadDotEnv() = (%v, %v), want (true, nil)", loaded, err)
-	}
-	if got := resolveFlagOrEnv("", "MANIFEST_DB_PATH"); got != "custom/manifest.sqlite" {
-		t.Fatalf("MANIFEST_DB_PATH from .env = %q, want custom/manifest.sqlite", got)
-	}
-	if got := resolveFlagOrEnv("flag/override.db", "MANIFEST_DB_PATH"); got != "flag/override.db" {
-		t.Fatalf("MANIFEST_DB_PATH flag override = %q, want flag/override.db", got)
+	if st.Servers[1].Server != server.JP || st.Servers[1].ResourceVersion != "10021599:TXjBqNhXf4Q6" ||
+		st.Servers[1].AppVersion != "2.33.2" || !st.Servers[1].AppVerPinned || st.Servers[1].StoreAppVersion != "2.34.0" {
+		t.Fatalf("unexpected JP status: %+v", st.Servers[1])
 	}
 }

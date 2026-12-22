@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"kudapan_lokal/internal/server"
 )
 
 func buildGooglePlayMockHTML(key, pkg, version, releaseNotes, dateStr string, updatedSec int64) string {
@@ -352,5 +354,78 @@ func TestFormatByteSize(t *testing.T) {
 		if got := FormatByteSize(tc.in); got != tc.want {
 			t.Errorf("FormatByteSize(%d) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestNewCheckerForServerJP(t *testing.T) {
+	var steamPath, playQuery, itunesQuery string
+
+	steamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		steamPath = r.URL.Path
+		_, _ = w.Write([]byte(`{
+			"status": "success",
+			"data": {
+				"3564400": {
+					"depots": {
+						"3564401": {
+							"manifests": {
+								"public": {"download": "1000", "gid": "999888777", "size": "2000"}
+							}
+						},
+						"branches": {
+							"public": {"buildid": "19001122", "timeupdated": "1796022261"}
+						}
+					}
+				}
+			}
+		}`))
+	}))
+	defer steamSrv.Close()
+
+	playSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		playQuery = r.URL.RawQuery
+		_, _ = w.Write([]byte(buildGooglePlayMockHTML("ds:5", DefaultJPAndroidPackageID, "2.33.2", "JP update", "Nov 24, 2026", 1795511878)))
+	}))
+	defer playSrv.Close()
+
+	itunesSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		itunesQuery = r.URL.RawQuery
+		_, _ = w.Write([]byte(`{
+			"resultCount": 1,
+			"results": [{
+				"trackId": 1325457827,
+				"version": "2.33.2",
+				"currentVersionReleaseDate": "2026-11-30T07:02:54Z"
+			}]
+		}`))
+	}))
+	defer itunesSrv.Close()
+
+	chk := NewCheckerForServer(server.JP,
+		WithSteamBaseURL(steamSrv.URL+"/v1/info"),
+		WithGooglePlayBaseURL(playSrv.URL),
+		WithITunesBaseURL(itunesSrv.URL),
+	)
+	res := chk.CheckAll(context.Background())
+	if len(res.Errors) != 0 {
+		t.Fatalf("unexpected JP CheckAll errors: %+v", res.Errors)
+	}
+	if steamPath != "/v1/info/3564400" {
+		t.Errorf("JP Steam path = %q, want /v1/info/3564400", steamPath)
+	}
+	if res.Versions[PlatformWindows].BuildID != "19001122" || res.Versions[PlatformWindows].ManifestGID != "999888777" {
+		t.Errorf("unexpected JP Windows info: %+v", res.Versions[PlatformWindows])
+	}
+	if !strings.Contains(playQuery, "id=jp.co.cygames.umamusume") || !strings.Contains(playQuery, "gl=jp") || !strings.Contains(playQuery, "hl=en") {
+		t.Errorf("JP Google Play query = %q, want id=jp.co.cygames.umamusume&gl=jp&hl=en", playQuery)
+	}
+	if res.Versions[PlatformAndroid].Version != "2.33.2" {
+		t.Errorf("unexpected JP Android info: %+v", res.Versions[PlatformAndroid])
+	}
+	if !strings.Contains(itunesQuery, "id=1325457827") || !strings.Contains(itunesQuery, "country=jp") {
+		t.Errorf("JP iTunes query = %q, want id=1325457827&country=jp", itunesQuery)
+	}
+	if res.Versions[PlatformIOS].Version != "2.33.2" {
+		t.Errorf("unexpected JP iOS info: %+v", res.Versions[PlatformIOS])
 	}
 }

@@ -192,12 +192,18 @@ func NewClient(appID, botToken string, opts ...Option) (*Client, error) {
 	return c, nil
 }
 
+type applicationCommandOptionChoice struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
 type applicationCommandOption struct {
-	Type         int    `json:"type"`
-	Name         string `json:"name"`
-	Description  string `json:"description"`
-	Required     bool   `json:"required,omitempty"`
-	ChannelTypes []int  `json:"channel_types,omitempty"`
+	Type         int                              `json:"type"`
+	Name         string                           `json:"name"`
+	Description  string                           `json:"description"`
+	Required     bool                             `json:"required,omitempty"`
+	ChannelTypes []int                            `json:"channel_types,omitempty"`
+	Choices      []applicationCommandOptionChoice `json:"choices,omitempty"`
 }
 
 type applicationCommand struct {
@@ -209,10 +215,21 @@ type applicationCommand struct {
 }
 
 // SyncCommands overwrites global Discord slash commands with /ping and
-// Administrator-only /notify-event and /notify-resource.
+// Administrator-only /notify-event and /notify-resource, each supporting an
+// optional server choice (Global EN / Japan JP).
 func (c *Client) SyncCommands(ctx context.Context) error {
 	adminPerm := strconv.FormatUint(PermAdministrator, 10)
 	dmFalse := false
+	serverOpt := applicationCommandOption{
+		Type:        3, // STRING
+		Name:        "server",
+		Description: "Game server region (defaults to Global EN)",
+		Required:    false,
+		Choices: []applicationCommandOptionChoice{
+			{Name: "Global (EN)", Value: "en"},
+			{Name: "Japan (JP)", Value: "jp"},
+		},
+	}
 	notifyOpts := []applicationCommandOption{
 		{
 			Type:         7, // CHANNEL
@@ -227,11 +244,24 @@ func (c *Client) SyncCommands(ctx context.Context) error {
 			Description: "Optional role to mention on notifications",
 			Required:    false,
 		},
+		serverOpt,
 	}
 	cmds := []applicationCommand{
 		{
 			Name:        "ping",
-			Description: "Check bot status, uptime, and current resource version",
+			Description: "Check bot status, uptime, and current resource versions",
+			Options: []applicationCommandOption{
+				{
+					Type:        3, // STRING
+					Name:        "server",
+					Description: "Optional game server filter (defaults to all servers)",
+					Required:    false,
+					Choices: []applicationCommandOptionChoice{
+						{Name: "Global (EN)", Value: "en"},
+						{Name: "Japan (JP)", Value: "jp"},
+					},
+				},
+			},
 		},
 		{
 			Name:                     "notify-event",

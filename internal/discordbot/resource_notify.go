@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"kudapan_lokal/internal/mdbdiff"
+	"kudapan_lokal/internal/server"
 )
 
 type resourceItem[T any] struct {
@@ -22,6 +23,12 @@ type resourceItem[T any] struct {
 // section, with Gacha Banner entries grouped by banner type). Returns ("", false)
 // when all five sections are empty.
 func FormatResourceUpdateMessage(diff *mdbdiff.DiffResult, roleID string) (string, bool) {
+	return FormatResourceUpdateMessageForServer("", diff, roleID)
+}
+
+// FormatResourceUpdateMessageForServer formats a combined Discord resource update
+// notification prefixed with srv.Tag() when srv is valid.
+func FormatResourceUpdateMessageForServer(srv server.ID, diff *mdbdiff.DiffResult, roleID string) (string, bool) {
 	if diff == nil {
 		return "", false
 	}
@@ -105,17 +112,48 @@ func FormatResourceUpdateMessage(diff *mdbdiff.DiffResult, roleID string) (strin
 	if roleID := strings.TrimSpace(roleID); roleID != "" {
 		fmt.Fprintf(&sb, "<@&%s>\n", roleID)
 	}
-	sb.WriteString("# Game Resource Update Detected!\n\n")
+	if srv.Valid() {
+		fmt.Fprintf(&sb, "# %s Game Resource Update Detected!\n\n", srv.Tag())
+	} else {
+		sb.WriteString("# Game Resource Update Detected!\n\n")
+	}
 	sb.WriteString(strings.Join(sections, "\n\n"))
 	return sb.String(), true
 }
 
-// BroadcastResourceUpdate sends the simplified game resource update message to
-// all Discord guilds registered via /notify-resource. Per-guild delivery errors
-// are logged and do not abort remaining guilds or fail the primary watcher.
+// BroadcastResourceUpdate sends the EN game resource update message to all
+// Discord guilds registered for EN via /notify-resource.
 func BroadcastResourceUpdate(
 	ctx context.Context,
-	store *Store,
+	store GuildStore,
+	sender MessageSender,
+	diff *mdbdiff.DiffResult,
+	logger *log.Logger,
+) int {
+	return broadcastResourceUpdate(ctx, server.EN, "", store, sender, diff, logger)
+}
+
+// BroadcastResourceUpdateForServer sends the server-tagged game resource update
+// message to all Discord guilds registered for srv via /notify-resource.
+func BroadcastResourceUpdateForServer(
+	ctx context.Context,
+	srv server.ID,
+	store GuildStore,
+	sender MessageSender,
+	diff *mdbdiff.DiffResult,
+	logger *log.Logger,
+) int {
+	if !srv.Valid() {
+		srv = server.EN
+	}
+	return broadcastResourceUpdate(ctx, srv, srv, store, sender, diff, logger)
+}
+
+func broadcastResourceUpdate(
+	ctx context.Context,
+	querySrv server.ID,
+	tagSrv server.ID,
+	store GuildStore,
 	sender MessageSender,
 	diff *mdbdiff.DiffResult,
 	logger *log.Logger,
@@ -126,13 +164,13 @@ func BroadcastResourceUpdate(
 	if logger == nil {
 		logger = log.Default()
 	}
-	if _, ok := FormatResourceUpdateMessage(diff, ""); !ok {
+	if _, ok := FormatResourceUpdateMessageForServer(tagSrv, diff, ""); !ok {
 		return 0
 	}
 
-	guilds, err := store.ListResourceGuilds(ctx)
+	guilds, err := store.ListDiscordResourceGuilds(ctx, querySrv)
 	if err != nil {
-		logger.Printf("[discord-resource] list resource guilds failed: %v", err)
+		logger.Printf("[%s/discord-resource] list resource guilds failed: %v", querySrv, err)
 		return 0
 	}
 	if len(guilds) == 0 {
@@ -141,17 +179,17 @@ func BroadcastResourceUpdate(
 
 	sent := 0
 	for _, g := range guilds {
-		msg, ok := FormatResourceUpdateMessage(diff, g.RoleID)
+		msg, ok := FormatResourceUpdateMessageForServer(tagSrv, diff, g.RoleID)
 		if !ok {
 			continue
 		}
 		if err := sender.SendChannelMessage(ctx, g.ChannelID, msg, g.RoleID); err != nil {
-			logger.Printf("[discord-resource] failed to notify guild %q channel %q: %v", g.GuildID, g.ChannelID, err)
+			logger.Printf("[%s/discord-resource] failed to notify guild %q channel %q: %v", querySrv, g.GuildID, g.ChannelID, err)
 			continue
 		}
 		sent++
 	}
-	logger.Printf("[discord-resource] sent resource update notification to %d/%d guild(s)", sent, len(guilds))
+	logger.Printf("[%s/discord-resource] sent resource update notification to %d/%d guild(s)", querySrv, sent, len(guilds))
 	return sent
 }
 

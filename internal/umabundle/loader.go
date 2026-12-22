@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"kudapan_lokal/internal/server"
 	"kudapan_lokal/internal/umaclient"
 	"kudapan_lokal/internal/unityfs"
 )
@@ -38,6 +39,7 @@ type AssetDownloader interface {
 // <DOWNLOAD_BUNDLE_PATH>/<hash[:2]>/<hash>, automatically downloads missing files via
 // umaclient.AssetDownloader, and parses them with internal/unityfs.
 type Loader struct {
+	server         server.ID
 	bundleDir      string
 	manifestDBPath string
 	downloader     AssetDownloader
@@ -48,6 +50,15 @@ type Loader struct {
 
 // LoaderOption customizes a Loader instance.
 type LoaderOption func(*Loader)
+
+// WithServer configures default bundleDir, manifestDBPath, and CDN base URL for srv (EN or JP).
+func WithServer(srv server.ID) LoaderOption {
+	return func(l *Loader) {
+		if srv.Valid() {
+			l.server = srv
+		}
+	}
+}
 
 // WithBundleDir overrides DOWNLOAD_BUNDLE_PATH (default "data/en/dat").
 func WithBundleDir(dir string) LoaderOption {
@@ -112,7 +123,9 @@ func NewLoader(opts ...LoaderOption) *Loader {
 		}
 	}
 	if l.bundleDir == "" {
-		if envDir := strings.TrimSpace(os.Getenv(EnvDownloadBundlePath)); envDir != "" {
+		if l.server.Valid() {
+			l.bundleDir = server.NewPaths("").BundleDir(l.server)
+		} else if envDir := strings.TrimSpace(os.Getenv(EnvDownloadBundlePath)); envDir != "" {
 			l.bundleDir = envDir
 		} else {
 			l.bundleDir = DefaultDownloadBundlePath
@@ -120,8 +133,15 @@ func NewLoader(opts ...LoaderOption) *Loader {
 	}
 	if l.downloader == nil {
 		var dlOpts []umaclient.DownloaderOption
-		if l.manifestDBPath != "" {
-			dlOpts = append(dlOpts, umaclient.WithManifestDBPath(l.manifestDBPath))
+		manifestPath := l.manifestDBPath
+		if manifestPath == "" && l.server.Valid() {
+			manifestPath = server.NewPaths("").ManifestDB(l.server)
+		}
+		if manifestPath != "" {
+			dlOpts = append(dlOpts, umaclient.WithManifestDBPath(manifestPath))
+		}
+		if l.server.Valid() {
+			dlOpts = append(dlOpts, umaclient.WithResourceURL(umaclient.ResourceURLForServer(l.server)))
 		}
 		l.downloader = umaclient.NewAssetDownloader(dlOpts...)
 	}

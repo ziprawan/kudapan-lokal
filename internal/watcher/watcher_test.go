@@ -8,6 +8,7 @@ import (
 	"log"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"kudapan_lokal/internal/masterdb"
 	"kudapan_lokal/internal/mdbdiff"
 	"kudapan_lokal/internal/savedata"
+	"kudapan_lokal/internal/server"
 )
 
 type fakeAppChecker struct {
@@ -250,15 +252,15 @@ func TestWatcherVerboseLoggingAndSchedule(t *testing.T) {
 
 	logs := logBuf.String()
 	for _, want := range []string{
-		"[check] starting update check",
-		"[check] seeded initial baseline",
-		"[check] server returned RES-VER=10008820",
-		"[check] resolving manifest chain for RES-VER=10008820",
-		"[check] diff complete: 2 table(s) changed, campaign_data (+1 / -0 / ~0)",
-		"[check]   table campaign_data: +1 / -0 / ~0",
-		"[check] updated RES-VER " + savedata.DefaultResVer + " -> 10008820",
-		"[check] RES-VER=10008820 matches local baseline; skipping manifest and database fetches",
-		"[check] no single_mode_scenario/champions_schedule changes; skipping notification",
+		"[en/check] starting update check",
+		"[en/check] seeded initial baseline",
+		"[en/check] server returned RES-VER=10008820",
+		"[en/check] resolving manifest chain for RES-VER=10008820",
+		"[en/check] diff complete: 2 table(s) changed, campaign_data (+1 / -0 / ~0)",
+		"[en/check]   table campaign_data: +1 / -0 / ~0",
+		"[en/check] updated RES-VER " + savedata.DefaultResVer + " -> 10008820",
+		"[en/check] RES-VER=10008820 matches local baseline; skipping manifest and database fetches",
+		"[en/check] no single_mode_scenario/champions_schedule changes; skipping notification",
 	} {
 		if !strings.Contains(logs, want) {
 			t.Errorf("logs missing %q;\ngot:\n%s", want, logs)
@@ -1172,5 +1174,109 @@ func TestWatcherAppVersionPreservedAcrossResVerUpdateAndAPIFailure(t *testing.T)
 	stAfterMaint, _ := LoadState(statePath)
 	if stAfterMaint.AppVersions[appver.PlatformAndroid].Version != "1.38.0" {
 		t.Fatalf("expected Android state persisted at 1.38.0, got %+v", stAfterMaint.AppVersions)
+	}
+}
+
+func TestWatcherMultiServerConcurrentAndJPPinnedAppVer(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "state.json")
+	sf, err := savedata.LoadOrInitState(statePath)
+	if err != nil {
+		t.Fatalf("LoadOrInitState: %v", err)
+	}
+
+	enBase := filepath.Join(dir, "en", "master.mdb")
+	jpBase := filepath.Join(dir, "jp", "master.mdb")
+	enNew := filepath.Join(dir, "en_new.mdb")
+	jpNew := filepath.Join(dir, "jp_new.mdb")
+	createWatcherTestDB(t, enNew, true)
+	createWatcherTestDB(t, jpNew, true)
+
+	enFetcher := &fakeFetcher{resVer: "10009001", srcDB: enNew}
+	jpFetcher := &fakeFetcher{resVer: "10021599:TXjBqNhXf4Q6", srcDB: jpNew}
+	enNotifier := &fakeNotifier{}
+	jpNotifier := &fakeNotifier{}
+
+	jpAppChecker := &fakeAppChecker{
+		res: &appver.CheckAllResult{
+			Versions: map[string]appver.VersionInfo{
+				appver.PlatformAndroid: {Platform: appver.PlatformAndroid, Version: "2.33.2"},
+				appver.PlatformIOS:     {Platform: appver.PlatformIOS, Version: "2.33.2"},
+			},
+		},
+	}
+
+	var jpAppCbCount int
+	enSvc, err := New(Config{
+		Server:       server.EN,
+		StatePath:    statePath,
+		MasterDBPath: enBase,
+	}, sf.ClientStore(server.EN), enFetcher, enNotifier, WithStateFile(sf), WithAutoSyncAppVer(true))
+	if err != nil {
+		t.Fatalf("New(EN): %v", err)
+	}
+	jpSvc, err := New(Config{
+		Server:       server.JP,
+		StatePath:    statePath,
+		MasterDBPath: jpBase,
+	}, sf.ClientStore(server.JP), jpFetcher, jpNotifier,
+		WithStateFile(sf),
+		WithAutoSyncAppVer(false),
+		WithAppVersionChecker(jpAppChecker),
+		WithOnAppUpdate(func(context.Context, []appver.Update, time.Time) {
+			jpAppCbCount++
+		}),
+	)
+	if err != nil {
+		t.Fatalf("New(JP): %v", err)
+	}
+
+	// Run EN and JP concurrently for baseline initialization.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, err := enSvc.RunOnce(context.Background())
+		errCh <- err
+	}()
+	go func() {
+		defer wg.Done()
+		_, err := jpSvc.RunOnce(context.Background())
+		errCh <- err
+	}()
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatalf("concurrent baseline RunOnce error: %v", err)
+		}
+	}
+
+	// JP client.app_ver must stay empty despite Android/iOS baseline at 2.33.2!
+	if got := sf.ClientStore(server.JP).Data().AppVer; got != "" {
+		t.Fatalf("JP client.app_ver = %q, want empty (autoSyncAppVer=false)", got)
+	}
+	if sf.ServerState(server.EN).LastResVer != "10009001" || sf.ServerState(server.JP).LastResVer != "10021599:TXjBqNhXf4Q6" {
+		t.Fatalf("unexpected merged state.json baselines: EN=%q JP=%q",
+			sf.ServerState(server.EN).LastResVer, sf.ServerState(server.JP).LastResVer)
+	}
+
+	// Simulate JP storefront bump to 2.34.0 -> alerts with [JP], updates jp.app_versions, keeps jp.client.app_ver empty.
+	jpAppChecker.res.Versions[appver.PlatformAndroid] = appver.VersionInfo{Platform: appver.PlatformAndroid, Version: "2.34.0"}
+	if _, err := jpSvc.RunOnce(context.Background()); err != nil {
+		t.Fatalf("RunOnce(JP app bump): %v", err)
+	}
+	if len(jpNotifier.messages) != 1 || !strings.Contains(jpNotifier.messages[0], "[JP] App Version Updated") || !strings.Contains(jpNotifier.messages[0], "2.34.0") {
+		t.Fatalf("expected [JP] App Version Updated notification, got: %+v", jpNotifier.messages)
+	}
+	if jpAppCbCount != 1 {
+		t.Fatalf("jpAppCbCount = %d, want 1", jpAppCbCount)
+	}
+	if got := sf.ClientStore(server.JP).Data().AppVer; got != "" {
+		t.Fatalf("JP client.app_ver mutated to %q after store bump; want empty", got)
+	}
+	if got := sf.ServerState(server.JP).AppVersions[appver.PlatformAndroid].Version; got != "2.34.0" {
+		t.Fatalf("jp.app_versions.Android = %q, want 2.34.0", got)
 	}
 }

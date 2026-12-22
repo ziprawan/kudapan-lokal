@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"kudapan_lokal/internal/mdbdiff"
+	"kudapan_lokal/internal/server"
 	"kudapan_lokal/internal/watcher"
 )
 
@@ -23,6 +24,7 @@ type MessageSender interface {
 
 // SchedulerConfig configures the Champions Meeting Discord notification scheduler.
 type SchedulerConfig struct {
+	Server       server.ID
 	MasterDBPath string
 	Interval     time.Duration
 	CheckOnStart bool
@@ -61,7 +63,7 @@ func WithAlignmentOffset(offset time.Duration) SchedulerOption {
 // and broadcasts notifications to configured Discord guild channels.
 type Scheduler struct {
 	cfg             SchedulerConfig
-	store           *Store
+	store           GuildStore
 	sender          MessageSender
 	logger          *log.Logger
 	now             func() time.Time
@@ -69,15 +71,18 @@ type Scheduler struct {
 }
 
 // NewScheduler constructs a Champions Meeting Discord notification Scheduler.
-func NewScheduler(cfg SchedulerConfig, store *Store, sender MessageSender, opts ...SchedulerOption) (*Scheduler, error) {
+func NewScheduler(cfg SchedulerConfig, store GuildStore, sender MessageSender, opts ...SchedulerOption) (*Scheduler, error) {
 	if store == nil {
 		return nil, errors.New("discord store cannot be nil")
 	}
 	if sender == nil {
 		return nil, errors.New("discord message sender cannot be nil")
 	}
+	if !cfg.Server.Valid() {
+		cfg.Server = server.EN
+	}
 	if strings.TrimSpace(cfg.MasterDBPath) == "" {
-		cfg.MasterDBPath = watcher.DefaultMasterDBPath
+		cfg.MasterDBPath = server.NewPaths("").MasterDB(cfg.Server)
 	}
 	if cfg.Interval <= 0 {
 		cfg.Interval = DefaultInterval
@@ -108,8 +113,8 @@ func NewScheduler(cfg SchedulerConfig, store *Store, sender MessageSender, opts 
 // Run runs the hourly Champions Meeting check loop aligned via
 // watcher.NextAlignedTimeWithOffset until ctx is canceled.
 func (s *Scheduler) Run(ctx context.Context) error {
-	s.logger.Printf("discord scheduler started (interval=%s, offset=%s, check_on_start=%v, db=%q)",
-		s.cfg.Interval, s.alignmentOffset, s.cfg.CheckOnStart, s.cfg.MasterDBPath)
+	s.logger.Printf("[%s] discord scheduler started (interval=%s, offset=%s, check_on_start=%v, db=%q)",
+		s.cfg.Server, s.cfg.Interval, s.alignmentOffset, s.cfg.CheckOnStart, s.cfg.MasterDBPath)
 
 	runOnce := func() {
 		sent, err := s.RunOnce(ctx)
@@ -117,18 +122,18 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return
 			}
-			s.logger.Printf("[discord-schedule] check failed: %v", err)
+			s.logger.Printf("[%s] [discord-schedule] check failed: %v", s.cfg.Server, err)
 			return
 		}
 		if sent > 0 {
-			s.logger.Printf("[discord-schedule] sent %d Champions Meeting notification(s)", sent)
+			s.logger.Printf("[%s] [discord-schedule] sent %d Champions Meeting notification(s)", s.cfg.Server, sent)
 		}
 	}
 
 	if s.cfg.CheckOnStart {
 		runOnce()
 		if ctx.Err() != nil {
-			s.logger.Printf("discord scheduler stopping: %v", ctx.Err())
+			s.logger.Printf("[%s] discord scheduler stopping: %v", s.cfg.Server, ctx.Err())
 			return ctx.Err()
 		}
 	}
@@ -146,14 +151,14 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		if wait < 0 {
 			wait = 0
 		}
-		s.logger.Printf("[discord-schedule] next check scheduled at %s (in %s)",
-			nextAt.Format("2006-01-02 15:04:05 MST"), wait.Round(time.Second))
+		s.logger.Printf("[%s] [discord-schedule] next check scheduled at %s (in %s)",
+			s.cfg.Server, nextAt.Format("2006-01-02 15:04:05 MST"), wait.Round(time.Second))
 
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			s.logger.Printf("discord scheduler stopping: %v", ctx.Err())
+			s.logger.Printf("[%s] discord scheduler stopping: %v", s.cfg.Server, ctx.Err())
 			return ctx.Err()
 		case <-timer.C:
 			runOnce()
@@ -172,7 +177,7 @@ func (s *Scheduler) RunOnce(ctx context.Context) (int, error) {
 	}
 
 	now := s.now().UTC()
-	lastID, ok, err := s.store.LastNotifiedID(ctx, EventTypeChampionsMeeting)
+	lastID, ok, err := s.store.LastNotifiedID(ctx, s.cfg.Server, EventTypeChampionsMeeting)
 	if err != nil {
 		return 0, err
 	}
@@ -181,10 +186,10 @@ func (s *Scheduler) RunOnce(ctx context.Context) (int, error) {
 		if err != nil {
 			return 0, err
 		}
-		if _, err := s.store.EnsureLastNotifiedID(ctx, EventTypeChampionsMeeting, seedID); err != nil {
+		if _, err := s.store.EnsureLastNotifiedID(ctx, s.cfg.Server, EventTypeChampionsMeeting, seedID); err != nil {
 			return 0, err
 		}
-		s.logger.Printf("[discord-schedule] initialized %s cursor at id=%d", EventTypeChampionsMeeting, seedID)
+		s.logger.Printf("[%s] [discord-schedule] initialized %s cursor at id=%d", s.cfg.Server, EventTypeChampionsMeeting, seedID)
 		return 0, nil
 	}
 
@@ -196,7 +201,7 @@ func (s *Scheduler) RunOnce(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 
-	guilds, err := s.store.ListGuilds(ctx)
+	guilds, err := s.store.ListDiscordEventGuilds(ctx, s.cfg.Server)
 	if err != nil {
 		return 0, err
 	}
@@ -207,21 +212,21 @@ func (s *Scheduler) RunOnce(ctx context.Context) (int, error) {
 			break
 		}
 		if !now.Before(m.EndTime) {
-			if err := s.store.SetLastNotifiedID(ctx, EventTypeChampionsMeeting, m.ID); err != nil {
+			if err := s.store.SetLastNotifiedID(ctx, s.cfg.Server, EventTypeChampionsMeeting, m.ID); err != nil {
 				return sentCount, err
 			}
 			continue
 		}
 
 		for _, g := range guilds {
-			msg := FormatChampionsRoundMessage(m, g.RoleID)
+			msg := FormatChampionsRoundMessageForServer(s.cfg.Server, m, g.RoleID)
 			if err := s.sender.SendChannelMessage(ctx, g.ChannelID, msg, g.RoleID); err != nil {
 				return sentCount, fmt.Errorf("notify guild %q channel %q: %w", g.GuildID, g.ChannelID, err)
 			}
 			sentCount++
 		}
 
-		if err := s.store.SetLastNotifiedID(ctx, EventTypeChampionsMeeting, m.ID); err != nil {
+		if err := s.store.SetLastNotifiedID(ctx, s.cfg.Server, EventTypeChampionsMeeting, m.ID); err != nil {
 			return sentCount, err
 		}
 	}
@@ -231,6 +236,12 @@ func (s *Scheduler) RunOnce(ctx context.Context) (int, error) {
 // FormatChampionsRoundMessage formats a Discord notification for a Champions
 // Meeting round start milestone, prepending a role mention when roleID is set.
 func FormatChampionsRoundMessage(m mdbdiff.ChampionsRoundMilestone, roleID string) string {
+	return FormatChampionsRoundMessageForServer("", m, roleID)
+}
+
+// FormatChampionsRoundMessageForServer formats a Discord Champions Meeting
+// notification prefixed with srv.Tag() when srv is valid.
+func FormatChampionsRoundMessageForServer(srv server.ID, m mdbdiff.ChampionsRoundMilestone, roleID string) string {
 	var sb strings.Builder
 	if roleID := strings.TrimSpace(roleID); roleID != "" {
 		fmt.Fprintf(&sb, "<@&%s>\n", roleID)
@@ -240,7 +251,11 @@ func FormatChampionsRoundMessage(m mdbdiff.ChampionsRoundMilestone, roleID strin
 	if title == "" {
 		title = fmt.Sprintf("Champions Meeting #%d", m.ChampionsID)
 	}
-	fmt.Fprintf(&sb, "**[Champions Meeting] #%d %s — %s**", m.ChampionsID, title, m.RoundLabel())
+	if srv.Valid() {
+		fmt.Fprintf(&sb, "**%s [Champions Meeting] #%d %s — %s**", srv.Tag(), m.ChampionsID, title, m.RoundLabel())
+	} else {
+		fmt.Fprintf(&sb, "**[Champions Meeting] #%d %s — %s**", m.ChampionsID, title, m.RoundLabel())
+	}
 	if course := strings.TrimSpace(m.Course); course != "" {
 		fmt.Fprintf(&sb, "\nCourse: %s", course)
 	}

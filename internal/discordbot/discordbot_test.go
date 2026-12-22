@@ -24,6 +24,7 @@ import (
 	"kudapan_lokal/internal/appver"
 	"kudapan_lokal/internal/manifestdb"
 	"kudapan_lokal/internal/mdbdiff"
+	"kudapan_lokal/internal/server"
 	"kudapan_lokal/internal/webhook"
 )
 
@@ -78,24 +79,24 @@ func TestStoreGuildsAndEventTracker(t *testing.T) {
 	}
 	defer store.Close()
 
-	if _, ok, err := store.LastNotifiedID(context.Background(), EventTypeChampionsMeeting); err != nil || ok {
+	if _, ok, err := store.LastNotifiedID(context.Background(), server.EN, EventTypeChampionsMeeting); err != nil || ok {
 		t.Fatalf("expected unset event_tracker, got ok=%v err=%v", ok, err)
 	}
 
-	seeded, err := store.EnsureLastNotifiedID(context.Background(), EventTypeChampionsMeeting, 42)
+	seeded, err := store.EnsureLastNotifiedID(context.Background(), server.EN, EventTypeChampionsMeeting, 42)
 	if err != nil || seeded != 42 {
 		t.Fatalf("EnsureLastNotifiedID(42) = (%d, %v), want (42, nil)", seeded, err)
 	}
 	// Second EnsureLastNotifiedID does not overwrite existing row.
-	seeded2, err := store.EnsureLastNotifiedID(context.Background(), EventTypeChampionsMeeting, 99)
+	seeded2, err := store.EnsureLastNotifiedID(context.Background(), server.EN, EventTypeChampionsMeeting, 99)
 	if err != nil || seeded2 != 42 {
 		t.Fatalf("EnsureLastNotifiedID(99) = (%d, %v), want (42, nil)", seeded2, err)
 	}
 
-	if err := store.SetLastNotifiedID(context.Background(), EventTypeChampionsMeeting, 55); err != nil {
+	if err := store.SetLastNotifiedID(context.Background(), server.EN, EventTypeChampionsMeeting, 55); err != nil {
 		t.Fatalf("SetLastNotifiedID(55) error = %v", err)
 	}
-	gotID, ok, err := store.LastNotifiedID(context.Background(), EventTypeChampionsMeeting)
+	gotID, ok, err := store.LastNotifiedID(context.Background(), server.EN, EventTypeChampionsMeeting)
 	if err != nil || !ok || gotID != 55 {
 		t.Fatalf("LastNotifiedID() = (%d, %v, %v), want (55, true, nil)", gotID, ok, err)
 	}
@@ -240,7 +241,7 @@ func TestNotifyChannelCommandAdminAndPermissions(t *testing.T) {
 		t.Fatalf("saved guilds = (%+v, %v)", guilds, err)
 	}
 	// Seeded to ID 2 (Round 1 already started at now-1h).
-	lastID, ok, err := store.LastNotifiedID(context.Background(), EventTypeChampionsMeeting)
+	lastID, ok, err := store.LastNotifiedID(context.Background(), server.EN, EventTypeChampionsMeeting)
 	if err != nil || !ok || lastID != 2 {
 		t.Fatalf("event_tracker = (%d, %v, %v), want (2, true, nil)", lastID, ok, err)
 	}
@@ -382,7 +383,7 @@ func TestSchedulerRoundsAndGlobalCursorProgression(t *testing.T) {
 	if err != nil || sent != 0 {
 		t.Fatalf("initial RunOnce() = (%d, %v), want (0, nil)", sent, err)
 	}
-	if id, ok, _ := store.LastNotifiedID(context.Background(), EventTypeChampionsMeeting); !ok || id != 0 {
+	if id, ok, _ := store.LastNotifiedID(context.Background(), server.EN, EventTypeChampionsMeeting); !ok || id != 0 {
 		t.Fatalf("initial cursor = (%d, %v), want (0, true)", id, ok)
 	}
 
@@ -403,7 +404,7 @@ func TestSchedulerRoundsAndGlobalCursorProgression(t *testing.T) {
 	if strings.Contains(sender.messages[1].content, "<@&") {
 		t.Errorf("guild 2 without role should not include role mention:\n%s", sender.messages[1].content)
 	}
-	if id, _, _ := store.LastNotifiedID(context.Background(), EventTypeChampionsMeeting); id != 2 {
+	if id, _, _ := store.LastNotifiedID(context.Background(), server.EN, EventTypeChampionsMeeting); id != 2 {
 		t.Errorf("cursor after Round 1 = %d, want 2", id)
 	}
 
@@ -443,7 +444,7 @@ func TestSchedulerRoundsAndGlobalCursorProgression(t *testing.T) {
 	if err != nil || sent != 2 || !strings.Contains(sender.messages[0].content, "Round 3 (Finals)") {
 		t.Fatalf("Round 3.3 RunOnce() = (%d, %v), msgs=%+v", sent, err, sender.messages)
 	}
-	if id, _, _ := store.LastNotifiedID(context.Background(), EventTypeChampionsMeeting); id != 6 {
+	if id, _, _ := store.LastNotifiedID(context.Background(), server.EN, EventTypeChampionsMeeting); id != 6 {
 		t.Errorf("cursor after Round 3.3 = %d, want 6", id)
 	}
 }
@@ -1087,5 +1088,120 @@ func TestBroadcastAppVersionUpdate(t *testing.T) {
 	}
 	if !strings.Contains(sender.messages[0].content, "# App Version Update Detected!") {
 		t.Errorf("unexpected broadcast content:\n%s", sender.messages[0].content)
+	}
+}
+
+func TestMultiServerDiscordCommandsPingAndRouting(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := OpenStore(filepath.Join(dir, "app.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	dcHandler, err := webhook.NewDiscordHandler(webhook.DiscordConfig{
+		PublicKey: pub,
+		Logger:    log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("NewDiscordHandler: %v", err)
+	}
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	RegisterPingCommand(dcHandler, func() BotStatus {
+		return BotStatus{
+			StartedAt:      now.Add(-2 * time.Hour),
+			CheckInterval:  time.Hour,
+			ScheduleOffset: 60 * time.Second,
+			Servers: []ServerStatus{
+				{Server: server.EN, Enabled: true, ResourceVersion: "10008810", AppVersion: "1.36.0"},
+				{Server: server.JP, Enabled: true, ResourceVersion: "10021510:TXjBqNhXf4Q6", AppVersion: "2.33.2", AppVerPinned: true, StoreAppVersion: "2.34.0"},
+			},
+		}
+	}, func() time.Time { return now })
+
+	RegisterMultiServerCommands(dcHandler, store, nil, nil, map[server.ID]bool{
+		server.EN: true,
+		server.JP: true,
+	}, func() time.Time { return now })
+
+	send := func(ix webhook.DiscordInteraction) webhook.DiscordInteractionResponse {
+		body, _ := json.Marshal(ix)
+		ts := "1700000000"
+		sig := hex.EncodeToString(ed25519.Sign(priv, append([]byte(ts), body...)))
+		req := httptest.NewRequest(http.MethodPost, "/api/webhook/discord", bytes.NewReader(body))
+		req.Header.Set("X-Signature-Ed25519", sig)
+		req.Header.Set("X-Signature-Timestamp", ts)
+		rec := httptest.NewRecorder()
+		dcHandler.ServeHTTP(rec, req)
+		var resp webhook.DiscordInteractionResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		return resp
+	}
+
+	// 1. /ping with no filter shows both EN and JP (with JP pinned + store annotation).
+	pingAll := send(webhook.DiscordInteraction{
+		ID:   "p1",
+		Type: webhook.DiscordInteractionApplicationCommand,
+		Data: &webhook.DiscordInteractionData{Name: "ping"},
+	})
+	for _, want := range []string{"**Global (EN)**", "10008810", "**Japan (JP)**", "10021510:TXjBqNhXf4Q6", "`2.33.2` (pinned; store: `2.34.0`)"} {
+		if !strings.Contains(pingAll.Data.Content, want) {
+			t.Errorf("/ping all missing %q:\n%s", want, pingAll.Data.Content)
+		}
+	}
+
+	// 2. /ping server=jp filters to JP only.
+	pingJP := send(webhook.DiscordInteraction{
+		ID:   "p2",
+		Type: webhook.DiscordInteractionApplicationCommand,
+		Data: &webhook.DiscordInteractionData{
+			Name:    "ping",
+			Options: []webhook.DiscordInteractionOption{{Name: "server", Type: 3, Value: "jp"}},
+		},
+	})
+	if !strings.Contains(pingJP.Data.Content, "**Japan (JP)**") || strings.Contains(pingJP.Data.Content, "**Global (EN)**") {
+		t.Errorf("/ping jp unexpected content:\n%s", pingJP.Data.Content)
+	}
+
+	// 3. /notify-resource with server=jp routes only to JP guild list.
+	resJP := send(webhook.DiscordInteraction{
+		ID:      "nr-jp",
+		Type:    webhook.DiscordInteractionApplicationCommand,
+		GuildID: "guild-1",
+		Member:  &webhook.DiscordInteractionMember{Permissions: strconv.FormatUint(PermAdministrator, 10)},
+		Data: &webhook.DiscordInteractionData{
+			Name: "notify-resource",
+			Options: []webhook.DiscordInteractionOption{
+				{Name: "channel", Type: 7, Value: "chan-jp"},
+				{Name: "server", Type: 3, Value: "jp"},
+			},
+		},
+	})
+	if !strings.Contains(resJP.Data.Content, "[JP]") || !strings.Contains(resJP.Data.Content, "<#chan-jp>") {
+		t.Errorf("unexpected /notify-resource jp reply: %+v", resJP.Data)
+	}
+
+	sender := &fakeSender{}
+	BroadcastAppVersionUpdateForServer(ctx, server.JP, store, sender, []appver.Update{
+		{Platform: appver.PlatformAndroid, OldVersion: "2.33.2", NewInfo: appver.VersionInfo{Platform: appver.PlatformAndroid, Version: "2.34.0"}},
+	}, log.New(io.Discard, "", 0))
+	if len(sender.messages) != 1 || sender.messages[0].channelID != "chan-jp" || !strings.Contains(sender.messages[0].content, "# [JP] App Version Update Detected!") {
+		t.Fatalf("unexpected JP app broadcast: %+v", sender.messages)
+	}
+	// EN has no registered resource guilds -> 0 sends.
+	sender.messages = nil
+	BroadcastAppVersionUpdateForServer(ctx, server.EN, store, sender, []appver.Update{
+		{Platform: appver.PlatformAndroid, OldVersion: "1.36.0", NewInfo: appver.VersionInfo{Platform: appver.PlatformAndroid, Version: "1.37.0"}},
+	}, log.New(io.Discard, "", 0))
+	if len(sender.messages) != 0 {
+		t.Fatalf("expected 0 EN broadcasts, got %+v", sender.messages)
 	}
 }

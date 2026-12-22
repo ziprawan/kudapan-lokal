@@ -11,8 +11,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"kudapan_lokal/internal/bsv"
 	"kudapan_lokal/internal/savedata"
+	"kudapan_lokal/internal/server"
 	"kudapan_lokal/internal/umaclient"
 )
 
@@ -103,11 +106,13 @@ type preDownloadResponse struct {
 // Receiver resolves and downloads master.mdb via the Uma Musume API and CDN.
 type Receiver struct {
 	store      *savedata.Store
-	client     *umaclient.Client
+	client     umaclient.Caller
+	server     server.ID
 	httpClient *http.Client
 	cdnBaseURL string
 	platform   string
 	device     int
+	deviceSet  bool
 	logger     *log.Logger
 }
 
@@ -148,24 +153,52 @@ func WithPlatform(platform string) Option {
 	}
 }
 
-// WithDevice overrides the integer device parameter sent in API requests (default 4).
-func WithDevice(device int) Option {
+// WithServer configures the target game server (EN or JP).
+func WithServer(srv server.ID) Option {
 	return func(r *Receiver) {
-		if device > 0 {
-			r.device = device
+		if srv.Valid() {
+			r.server = srv
 		}
 	}
 }
 
-// New constructs a Receiver backed by store and client.
+// WithDevice overrides the integer device parameter sent in API requests (default 4 for EN, 2 for JP).
+func WithDevice(device int) Option {
+	return func(r *Receiver) {
+		if device > 0 {
+			r.device = device
+			r.deviceSet = true
+		}
+	}
+}
+
+// New constructs a Receiver backed by store and an EN umaclient.Client.
 // If client is nil, a default umaclient.Client is created from store.
 func New(store *savedata.Store, client *umaclient.Client, opts ...Option) (*Receiver, error) {
 	if store == nil {
 		return nil, errors.New("savedata store cannot be nil")
 	}
+	var caller umaclient.Caller = client
 	if client == nil {
 		var err error
 		client, err = umaclient.New(store)
+		if err != nil {
+			return nil, fmt.Errorf("create default umaclient: %w", err)
+		}
+		caller = client
+	}
+	return NewWithCaller(store, caller, opts...)
+}
+
+// NewWithCaller constructs a Receiver backed by store and any umaclient.Caller
+// (EN *umaclient.Client or JP *umaclient.JPClient).
+func NewWithCaller(store *savedata.Store, caller umaclient.Caller, opts ...Option) (*Receiver, error) {
+	if store == nil {
+		return nil, errors.New("savedata store cannot be nil")
+	}
+	if caller == nil {
+		var err error
+		caller, err = umaclient.New(store)
 		if err != nil {
 			return nil, fmt.Errorf("create default umaclient: %w", err)
 		}
@@ -173,14 +206,25 @@ func New(store *savedata.Store, client *umaclient.Client, opts ...Option) (*Rece
 
 	r := &Receiver{
 		store:      store,
-		client:     client,
+		client:     caller,
+		server:     server.EN,
 		httpClient: &http.Client{Timeout: 60 * time.Second},
 		platform:   DefaultPlatform,
 		device:     DefaultDevice,
 	}
+	if _, isJP := caller.(*umaclient.JPClient); isJP {
+		r.server = server.JP
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(r)
+		}
+	}
+	if r.server == server.JP && !r.deviceSet {
+		if jpClient, ok := caller.(*umaclient.JPClient); ok && jpClient.Config().Device > 0 {
+			r.device = jpClient.Config().Device
+		} else {
+			r.device = umaclient.DefaultJPDevice
 		}
 	}
 	return r, nil
@@ -212,13 +256,25 @@ func (r *Receiver) CheckResourceVersion(ctx context.Context) (*ResourceVersionIn
 		return nil, fmt.Errorf("parse savedata viewer_id %q: %w", meta.ViewerID, err)
 	}
 
-	r.logf("calling tool/get_pre_download_resource_version (viewer_id=%d, device=%d, current_res_ver=%s)",
-		viewerID, r.device, meta.ResVer)
+	r.logf("calling tool/get_pre_download_resource_version (server=%s, viewer_id=%d, device=%d, current_res_ver=%s)",
+		r.server, viewerID, r.device, meta.ResVer)
+
+	var reqPayload any
+	if r.server == server.JP {
+		udid, err := uuid.Parse(meta.UDID)
+		if err != nil {
+			return nil, fmt.Errorf("parse savedata udid %q: %w", meta.UDID, err)
+		}
+		reqPayload = umaclient.DefaultJPRequestCommon(viewerID, r.device, udid)
+	} else {
+		reqPayload = map[string]any{
+			"viewer_id": viewerID,
+			"device":    r.device,
+		}
+	}
+
 	var apiResp preDownloadResponse
-	if err := r.client.CallInto(ctx, "tool/get_pre_download_resource_version", map[string]any{
-		"viewer_id": viewerID,
-		"device":    r.device,
-	}, &apiResp); err != nil {
+	if err := r.client.CallInto(ctx, "tool/get_pre_download_resource_version", reqPayload, &apiResp); err != nil {
 		return nil, fmt.Errorf("fetch resource version: %w", err)
 	}
 	if apiResp.DataHeaders.ResultCode != 1 {
@@ -246,7 +302,7 @@ func (r *Receiver) CheckResourceVersion(ctx context.Context) (*ResourceVersionIn
 		cdnBase = normalizeCDNBaseURL(apiResp.DataHeaders.ServerList.ResourceServer)
 	}
 	if cdnBase == "" {
-		cdnBase = DefaultCDNBaseURL
+		cdnBase = r.defaultCDNBaseURL()
 	}
 
 	return &ResourceVersionInfo{
@@ -255,13 +311,20 @@ func (r *Receiver) CheckResourceVersion(ctx context.Context) (*ResourceVersionIn
 	}, nil
 }
 
+func (r *Receiver) defaultCDNBaseURL() string {
+	if r.server == server.JP {
+		return DefaultJPCDNBaseURL
+	}
+	return DefaultCDNBaseURL
+}
+
 func (r *Receiver) resolveCDNBase(cdnBase string) string {
 	base := normalizeCDNBaseURL(cdnBase)
 	if base == "" {
 		base = r.cdnBaseURL
 	}
 	if base == "" {
-		base = DefaultCDNBaseURL
+		base = r.defaultCDNBaseURL()
 	}
 	return base
 }
@@ -279,9 +342,24 @@ func (r *Receiver) FetchPlatformManifests(ctx context.Context, rv *ResourceVersi
 	resVer := strings.TrimSpace(rv.ResourceVersion)
 	cdnBase := r.resolveCDNBase(rv.CDNBaseURL)
 
-	rootURL := fmt.Sprintf("%s%s/manifests/manifestdat/root.manifest.bsv", cdnBase, resVer)
-	r.logf("fetching root manifest: %s", rootURL)
-	rootEntries, err := r.fetchManifestEntries(ctx, rootURL)
+	var (
+		rootURL     string
+		rootEntries []ManifestEntry
+		err         error
+	)
+	if r.server == server.JP {
+		rootHash, rootLen, parseErr := JPRootManifestHashName(resVer)
+		if parseErr != nil {
+			return nil, fmt.Errorf("parse JP root manifest resource version: %w", parseErr)
+		}
+		rootURL = manifestCDNURL(cdnBase, rootHash)
+		r.logf("fetching JP root manifest (expected %d bytes): %s", rootLen, rootURL)
+		rootEntries, err = r.fetchManifestEntriesWithLen(ctx, rootURL, rootLen)
+	} else {
+		rootURL = fmt.Sprintf("%s%s/manifests/manifestdat/root.manifest.bsv", cdnBase, resVer)
+		r.logf("fetching root manifest: %s", rootURL)
+		rootEntries, err = r.fetchManifestEntries(ctx, rootURL)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("fetch root manifest (%s): %w", rootURL, err)
 	}
@@ -444,6 +522,10 @@ func (r *Receiver) DownloadMasterInfo(ctx context.Context, info *MasterInfo, dst
 }
 
 func (r *Receiver) fetchManifestEntries(ctx context.Context, url string) ([]ManifestEntry, error) {
+	return r.fetchManifestEntriesWithLen(ctx, url, 0)
+}
+
+func (r *Receiver) fetchManifestEntriesWithLen(ctx context.Context, url string, expectedLen int64) ([]ManifestEntry, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -463,6 +545,9 @@ func (r *Receiver) fetchManifestEntries(ctx context.Context, url string) ([]Mani
 	}
 	if len(body) > maxManifestBytes {
 		return nil, fmt.Errorf("compressed manifest exceeds %d bytes", maxManifestBytes)
+	}
+	if expectedLen > 0 && int64(len(body)) != expectedLen {
+		return nil, fmt.Errorf("manifest size mismatch: got %d bytes, expected %d", len(body), expectedLen)
 	}
 
 	bsvData, err := DecompressMaybeLZ4(body)
@@ -550,6 +635,54 @@ func DecodeManifest(bsvData []byte) ([]ManifestEntry, error) {
 		}
 
 	default:
+		if cols > 7 {
+			for {
+				row, ok, err := rd.Next()
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					return out, nil
+				}
+				name, err := row[0].AsString()
+				if err != nil {
+					return nil, fmt.Errorf("manifest col 0 (name): %w", err)
+				}
+				deps, err := row[1].AsString()
+				if err != nil {
+					return nil, fmt.Errorf("manifest col 1 (deps): %w", err)
+				}
+				group, err := row[2].AsUint64()
+				if err != nil {
+					return nil, fmt.Errorf("manifest col 2 (group): %w", err)
+				}
+				kind, err := row[3].AsUint64()
+				if err != nil {
+					return nil, fmt.Errorf("manifest col 3 (kind): %w", err)
+				}
+				length, err := row[4].AsInt64()
+				if err != nil {
+					return nil, fmt.Errorf("manifest col 4 (length): %w", err)
+				}
+				checksum, err := row[5].AsInt64()
+				if err != nil {
+					return nil, fmt.Errorf("manifest col 5 (checksum): %w", err)
+				}
+				encKey, err := row[6].AsUint64()
+				if err != nil {
+					return nil, fmt.Errorf("manifest col 6 (encryption_key): %w", err)
+				}
+				out = append(out, ManifestEntry{
+					Name:          name,
+					Dependencies:  deps,
+					BundleGroup:   uint32(group),
+					AssetKind:     uint32(kind),
+					Length:        length,
+					Checksum:      checksum,
+					EncryptionKey: encKey,
+				})
+			}
+		}
 		return nil, fmt.Errorf("unsupported manifest column count %d", cols)
 	}
 }

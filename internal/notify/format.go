@@ -10,6 +10,7 @@ import (
 
 	"kudapan_lokal/internal/appver"
 	"kudapan_lokal/internal/mdbdiff"
+	"kudapan_lokal/internal/server"
 )
 
 const (
@@ -17,16 +18,29 @@ const (
 	maxAppNotesRunes   = 500
 )
 
+func serverTagPrefix(srv server.ID) string {
+	if srv.Valid() {
+		return srv.Tag() + " "
+	}
+	return ""
+}
+
 // FormatSummaryMessage formats Message 1: resource version header plus non-zero
 // per-table add/del/change counts.
 func FormatSummaryMessage(oldResVer, newResVer string, diff *mdbdiff.DiffResult) string {
+	return FormatSummaryMessageForServer("", oldResVer, newResVer, diff)
+}
+
+// FormatSummaryMessageForServer formats Message 1 prefixed with srv.Tag() when srv is valid.
+func FormatSummaryMessageForServer(srv server.ID, oldResVer, newResVer string, diff *mdbdiff.DiffResult) string {
 	var sb strings.Builder
+	prefix := html.EscapeString(serverTagPrefix(srv))
 
 	if oldResVer != "" {
-		fmt.Fprintf(&sb, "<b>master.mdb updated</b> (<code>%s</code> -> <code>%s</code>)\n",
-			html.EscapeString(oldResVer), html.EscapeString(newResVer))
+		fmt.Fprintf(&sb, "<b>%smaster.mdb updated</b> (<code>%s</code> -> <code>%s</code>)\n",
+			prefix, html.EscapeString(oldResVer), html.EscapeString(newResVer))
 	} else {
-		fmt.Fprintf(&sb, "<b>master.mdb updated</b> (<code>%s</code>)\n", html.EscapeString(newResVer))
+		fmt.Fprintf(&sb, "<b>%smaster.mdb updated</b> (<code>%s</code>)\n", prefix, html.EscapeString(newResVer))
 	}
 
 	var body strings.Builder
@@ -79,10 +93,21 @@ func FormatCampaignAndAnnounceMessage(
 	announce mdbdiff.AnnounceDiff,
 	now time.Time,
 ) (string, bool) {
+	return FormatCampaignAndAnnounceMessageForServer("", campaign, announce, now)
+}
+
+// FormatCampaignAndAnnounceMessageForServer formats Message 2 prefixed with srv.Tag() when srv is valid.
+func FormatCampaignAndAnnounceMessageForServer(
+	srv server.ID,
+	campaign mdbdiff.CampaignDiff,
+	announce mdbdiff.AnnounceDiff,
+	now time.Time,
+) (string, bool) {
 	if campaign.IsEmpty() && announce.IsEmpty() {
 		return "", false
 	}
 
+	prefix := serverTagPrefix(srv)
 	nowUTC := now.UTC()
 	var sb strings.Builder
 	wroteSection := false
@@ -97,7 +122,7 @@ func FormatCampaignAndAnnounceMessage(
 			Deleted: campaign.Deleted,
 			Changed: changed,
 		}
-		writeEntryDiffBlock(&sb, "campaign_data changes", entryDiff, nowUTC, formatCampaignItem, formatCampaignChangeItem)
+		writeEntryDiffBlock(&sb, prefix+"campaign_data changes", entryDiff, nowUTC, formatCampaignItem, formatCampaignChangeItem)
 		wroteSection = true
 	}
 
@@ -105,7 +130,7 @@ func FormatCampaignAndAnnounceMessage(
 		if wroteSection {
 			sb.WriteString("\n\n")
 		}
-		writeEntryDiffBlock(&sb, "announce_data changes", announce, nowUTC, formatAnnounceItem, formatAnnounceChangeItem)
+		writeEntryDiffBlock(&sb, prefix+"announce_data changes", announce, nowUTC, formatAnnounceItem, formatAnnounceChangeItem)
 	}
 
 	return sb.String(), true
@@ -130,30 +155,42 @@ func FormatScheduleMessage(
 	story mdbdiff.StoryEventDiff,
 	now time.Time,
 ) (string, bool) {
+	return FormatScheduleMessageForServer("", scenario, champions, story, now)
+}
+
+// FormatScheduleMessageForServer formats Message 3 prefixed with srv.Tag() when srv is valid.
+func FormatScheduleMessageForServer(
+	srv server.ID,
+	scenario mdbdiff.ScenarioDiff,
+	champions mdbdiff.ChampionsDiff,
+	story mdbdiff.StoryEventDiff,
+	now time.Time,
+) (string, bool) {
 	if scenario.IsEmpty() && champions.IsEmpty() && story.IsEmpty() {
 		return "", false
 	}
 
+	prefix := serverTagPrefix(srv)
 	nowUTC := now.UTC()
 	var sb strings.Builder
 	wroteSection := false
 
 	if !scenario.IsEmpty() {
-		writeEntryDiffBlock(&sb, "single_mode_scenario changes", scenario, nowUTC, formatScenarioItem, formatScenarioChangeItem)
+		writeEntryDiffBlock(&sb, prefix+"single_mode_scenario changes", scenario, nowUTC, formatScenarioItem, formatScenarioChangeItem)
 		wroteSection = true
 	}
 	if !champions.IsEmpty() {
 		if wroteSection {
 			sb.WriteString("\n\n")
 		}
-		writeEntryDiffBlock(&sb, "champions_schedule changes", champions, nowUTC, formatChampionsItem, formatChampionsChangeItem)
+		writeEntryDiffBlock(&sb, prefix+"champions_schedule changes", champions, nowUTC, formatChampionsItem, formatChampionsChangeItem)
 		wroteSection = true
 	}
 	if !story.IsEmpty() {
 		if wroteSection {
 			sb.WriteString("\n\n")
 		}
-		writeEntryDiffBlock(&sb, "story_event_data changes", story, nowUTC, formatStoryEventItem, formatStoryEventChangeItem)
+		writeEntryDiffBlock(&sb, prefix+"story_event_data changes", story, nowUTC, formatStoryEventItem, formatStoryEventChangeItem)
 	}
 
 	return sb.String(), true
@@ -355,6 +392,12 @@ func pluralUnit(n int, unit string) string {
 // more platform app version updates ordered canonically (Windows, Android, iOS).
 // Returns ("", false) when updates is empty.
 func FormatAppVersionUpdateMessage(updates []appver.Update) (string, bool) {
+	return FormatAppVersionUpdateMessageForServer("", updates)
+}
+
+// FormatAppVersionUpdateMessageForServer formats an app version update alert prefixed
+// with srv.Tag() when srv is valid.
+func FormatAppVersionUpdateMessageForServer(srv server.ID, updates []appver.Update) (string, bool) {
 	if len(updates) == 0 {
 		return "", false
 	}
@@ -369,7 +412,7 @@ func FormatAppVersionUpdateMessage(updates []appver.Update) (string, bool) {
 	})
 
 	var sb strings.Builder
-	sb.WriteString("<b>App Version Updated</b>")
+	fmt.Fprintf(&sb, "<b>%sApp Version Updated</b>", html.EscapeString(serverTagPrefix(srv)))
 
 	for _, u := range sorted {
 		platform := u.Platform

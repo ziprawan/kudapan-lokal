@@ -86,6 +86,24 @@ func resolveResVer(flagVal string) (string, error) {
 		return s, nil
 	}
 	if b, err := os.ReadFile("data/state.json"); err == nil {
+		// Support unified multi-server state.json ("en": {"last_res_ver": ..., "client": {"res_ver": ...}}).
+		var nested struct {
+			EN struct {
+				LastResVer string `json:"last_res_ver"`
+				Client     struct {
+					ResVer string `json:"res_ver"`
+				} `json:"client"`
+			} `json:"en"`
+		}
+		if json.Unmarshal(b, &nested) == nil {
+			if s := strings.TrimSpace(nested.EN.LastResVer); s != "" {
+				return s, nil
+			}
+			if s := strings.TrimSpace(nested.EN.Client.ResVer); s != "" {
+				return s, nil
+			}
+		}
+		// Fallback to legacy flat state.json.
 		var sf stateFile
 		if json.Unmarshal(b, &sf) == nil && strings.TrimSpace(sf.LastResVer) != "" {
 			return strings.TrimSpace(sf.LastResVer), nil

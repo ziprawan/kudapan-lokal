@@ -14,13 +14,17 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"kudapan_lokal/internal/server"
 )
 
 const (
 	// DefaultResourceURL is the default Uma Musume Global CDN base URL.
 	DefaultResourceURL = "https://assets-umamusume-en.akamaized.net/dl/vertical"
+	// DefaultJPResourceURL is the default Uma Musume JP CDN base URL.
+	DefaultJPResourceURL = "https://prd-storage-app-umamusume.akamaized.net/dl"
 	// DefaultManifestDBPath is the default SQLite manifest database path.
-	DefaultManifestDBPath = "data/manifest.db"
+	DefaultManifestDBPath = "data/en/manifest.db"
 	// EnvManifestDBPath is the environment variable naming the SQLite manifest database path.
 	EnvManifestDBPath = "MANIFEST_DB_PATH"
 	// DefaultMaxDownloadBytes caps single-asset CDN downloads (512 MiB).
@@ -35,6 +39,14 @@ var (
 	// ErrWindowsAssetMissing indicates the manifest row exists but has no Windows platform entry.
 	ErrWindowsAssetMissing = errors.New("umaclient: windows asset metadata missing in manifest")
 )
+
+// ResourceURLForServer returns the default CDN base URL for srv.
+func ResourceURLForServer(srv server.ID) string {
+	if srv == server.JP {
+		return DefaultJPResourceURL
+	}
+	return DefaultResourceURL
+}
 
 var defaultAssetEndpoints = map[string]string{
 	"_3d_cutt":       "/Windows/assetbundles",

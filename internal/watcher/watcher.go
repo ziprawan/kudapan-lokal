@@ -17,11 +17,12 @@ import (
 	"kudapan_lokal/internal/mdbdiff"
 	"kudapan_lokal/internal/notify"
 	"kudapan_lokal/internal/savedata"
+	"kudapan_lokal/internal/server"
 )
 
 const (
 	// DefaultMasterDBPath is the default cached baseline master.mdb location.
-	DefaultMasterDBPath = "data/master.mdb"
+	DefaultMasterDBPath = "data/en/master.mdb"
 	// DefaultInterval is the default polling interval (once per hour).
 	DefaultInterval = time.Hour
 	// DefaultAlignmentOffsetSeconds is the default delay in seconds past the top
@@ -60,6 +61,7 @@ type AppVersionCheckResult struct {
 
 // Config configures the hourly resource watcher.
 type Config struct {
+	Server           server.ID
 	StatePath        string
 	MasterDBPath     string
 	SeedMasterDBPath string
@@ -93,6 +95,8 @@ type AppUpdateCallback func(ctx context.Context, updates []appver.Update, checke
 type Service struct {
 	cfg             Config
 	store           *savedata.Store
+	stateFile       *savedata.StateFile
+	autoSyncAppVer  bool
 	fetcher         MasterFetcher
 	notifier        notify.Notifier
 	onUpdate        UpdateCallback
@@ -167,6 +171,25 @@ func WithAppVersionChecker(checker AppVersionChecker) Option {
 	}
 }
 
+// WithStateFile binds the watcher to a unified mutex-guarded savedata.StateFile
+// so concurrent EN/JP client and watcher updates share one lock and state.json file.
+func WithStateFile(sf *savedata.StateFile) Option {
+	return func(s *Service) {
+		if sf != nil {
+			s.stateFile = sf
+		}
+	}
+}
+
+// WithAutoSyncAppVer controls whether detected Android/iOS store version bumps
+// automatically advance store's client.app_ver (default true; set false for JP
+// where APP-VER is strictly pinned to JP_APP_VER from .env).
+func WithAutoSyncAppVer(enabled bool) Option {
+	return func(s *Service) {
+		s.autoSyncAppVer = enabled
+	}
+}
+
 // WithOnAppUpdate registers a callback invoked whenever one or more platforms
 // publish a new app version and primary notifications succeed.
 func WithOnAppUpdate(fn AppUpdateCallback) Option {
@@ -188,6 +211,9 @@ func New(cfg Config, store *savedata.Store, fetcher MasterFetcher, notifier noti
 	if notifier == nil {
 		return nil, errors.New("notifier cannot be nil")
 	}
+	if !cfg.Server.Valid() {
+		cfg.Server = server.EN
+	}
 	if cfg.StatePath == "" {
 		cfg.StatePath = DefaultStatePath
 	}
@@ -201,6 +227,7 @@ func New(cfg Config, store *savedata.Store, fetcher MasterFetcher, notifier noti
 	s := &Service{
 		cfg:             cfg,
 		store:           store,
+		autoSyncAppVer:  true,
 		fetcher:         fetcher,
 		notifier:        notifier,
 		logger:          log.Default(),
@@ -256,10 +283,56 @@ func formatWaitDuration(d time.Duration) time.Duration {
 	return d.Round(time.Millisecond)
 }
 
+func (s *Service) checkTag() string {
+	return fmt.Sprintf("[%s/check]", s.cfg.Server)
+}
+
+func (s *Service) appCheckTag() string {
+	return fmt.Sprintf("[%s/app-check]", s.cfg.Server)
+}
+
+func (s *Service) loadState() (State, error) {
+	if s.stateFile != nil {
+		srvState := s.stateFile.ServerState(s.cfg.Server)
+		return State{
+			LastResVer:       srvState.LastResVer,
+			PendingOldResVer: srvState.PendingOldResVer,
+			AppVersions:      srvState.AppVersions,
+		}, nil
+	}
+	return LoadServerState(s.cfg.StatePath, s.cfg.Server)
+}
+
+func (s *Service) saveState(st State) error {
+	if s.stateFile != nil {
+		return s.stateFile.UpdateServerState(s.cfg.Server, func(target *savedata.ServerState) error {
+			target.LastResVer = st.LastResVer
+			target.PendingOldResVer = st.PendingOldResVer
+			if st.AppVersions != nil {
+				target.AppVersions = make(map[string]AppVersionState, len(st.AppVersions))
+				for k, v := range st.AppVersions {
+					target.AppVersions[k] = v
+				}
+			} else {
+				target.AppVersions = nil
+			}
+			return nil
+		})
+	}
+	return SaveStateAtomic(s.cfg.StatePath, st)
+}
+
+func (s *Service) stateDisplayPath() string {
+	if s.stateFile != nil && s.stateFile.Path() != "" {
+		return s.stateFile.Path()
+	}
+	return s.cfg.StatePath
+}
+
 // Run runs the check loop aligned to cfg.Interval boundaries until ctx is canceled.
 func (s *Service) Run(ctx context.Context) error {
-	s.logger.Printf("watcher loop started (interval=%s, offset=%s, check_on_start=%v, db=%q, state=%q)",
-		s.cfg.Interval, s.alignmentOffset, s.cfg.CheckOnStart, s.cfg.MasterDBPath, s.cfg.StatePath)
+	s.logger.Printf("[%s] watcher loop started (interval=%s, offset=%s, check_on_start=%v, db=%q, state=%q)",
+		s.cfg.Server, s.cfg.Interval, s.alignmentOffset, s.cfg.CheckOnStart, s.cfg.MasterDBPath, s.stateDisplayPath())
 
 	runCheck := func() {
 		started := s.now()
@@ -269,7 +342,7 @@ func (s *Service) Run(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return
 			}
-			s.logger.Printf("[check] failed (after %s): %v", elapsed, err)
+			s.logger.Printf("%s failed (after %s): %v", s.checkTag(), elapsed, err)
 			return
 		}
 		s.LogCheckResult(res, elapsed)
@@ -278,7 +351,7 @@ func (s *Service) Run(ctx context.Context) error {
 	if s.cfg.CheckOnStart {
 		runCheck()
 		if ctx.Err() != nil {
-			s.logger.Printf("watcher loop stopping: %v", ctx.Err())
+			s.logger.Printf("[%s] watcher loop stopping: %v", s.cfg.Server, ctx.Err())
 			return ctx.Err()
 		}
 	}
@@ -296,14 +369,14 @@ func (s *Service) Run(ctx context.Context) error {
 		if wait < 0 {
 			wait = 0
 		}
-		s.logger.Printf("next check scheduled at %s (in %s)",
-			nextAt.Format("2006-01-02 15:04:05 MST"), formatWaitDuration(wait))
+		s.logger.Printf("[%s] next check scheduled at %s (in %s)",
+			s.cfg.Server, nextAt.Format("2006-01-02 15:04:05 MST"), formatWaitDuration(wait))
 
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			s.logger.Printf("watcher loop stopping: %v", ctx.Err())
+			s.logger.Printf("[%s] watcher loop stopping: %v", s.cfg.Server, ctx.Err())
 			return ctx.Err()
 		case <-timer.C:
 			runCheck()
@@ -319,13 +392,13 @@ func (s *Service) LogCheckResult(res *CheckResult, elapsed time.Duration) {
 	appSuffix := formatAppCheckSummarySuffix(res.AppVersionCheck)
 	switch {
 	case res.BaselineInitialized:
-		s.logger.Printf("[check] initialized baseline master.mdb at RES-VER=%s (no notification sent%s, took %s)",
-			res.NewResVer, appSuffix, elapsed)
+		s.logger.Printf("%s initialized baseline master.mdb at RES-VER=%s (no notification sent%s, took %s)",
+			s.checkTag(), res.NewResVer, appSuffix, elapsed)
 	case res.Updated:
-		s.logger.Printf("[check] updated RES-VER %s -> %s (%d table(s) changed, sent %d message(s)%s, took %s)",
-			displayVer(res.OldResVer), res.NewResVer, len(res.Diff.Tables), len(res.SentMessages), appSuffix, elapsed)
+		s.logger.Printf("%s updated RES-VER %s -> %s (%d table(s) changed, sent %d message(s)%s, took %s)",
+			s.checkTag(), displayVer(res.OldResVer), res.NewResVer, len(res.Diff.Tables), len(res.SentMessages), appSuffix, elapsed)
 	default:
-		s.logger.Printf("[check] RES-VER=%s unchanged%s (took %s)", res.NewResVer, appSuffix, elapsed)
+		s.logger.Printf("%s RES-VER=%s unchanged%s (took %s)", s.checkTag(), res.NewResVer, appSuffix, elapsed)
 	}
 }
 
@@ -355,12 +428,13 @@ func formatAppCheckSummarySuffix(appRes *AppVersionCheckResult) string {
 // RunOnce performs a single update check, diffing and notifying when a new RES-VER is found.
 func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 	checkedAt := s.now().UTC()
-	st, err := LoadState(s.cfg.StatePath)
+	st, err := s.loadState()
 	if err != nil {
 		return nil, err
 	}
-	s.logger.Printf("[check] starting update check (last_res_ver=%s, baseline_db=%q)",
-		displayVer(st.LastResVer), s.cfg.MasterDBPath)
+	tag := s.checkTag()
+	s.logger.Printf("%s starting update check (last_res_ver=%s, baseline_db=%q)",
+		tag, displayVer(st.LastResVer), s.cfg.MasterDBPath)
 
 	// Capture savedata RES-VER prior to CheckResourceVersion updating savedata.Store.
 	prevSavedResVer := s.store.Data().ResVer
@@ -371,22 +445,22 @@ func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 	if seeded {
 		if st.LastResVer == "" && st.PendingOldResVer == "" && prevSavedResVer != "" {
 			st.PendingOldResVer = prevSavedResVer
-			if err := SaveStateAtomic(s.cfg.StatePath, st); err != nil {
+			if err := s.saveState(st); err != nil {
 				return nil, err
 			}
 		}
-		s.logger.Printf("[check] seeded initial baseline %q from %q (pending_old_res_ver=%s)",
-			s.cfg.MasterDBPath, s.cfg.SeedMasterDBPath, displayVer(st.PendingOldResVer))
+		s.logger.Printf("%s seeded initial baseline %q from %q (pending_old_res_ver=%s)",
+			tag, s.cfg.MasterDBPath, s.cfg.SeedMasterDBPath, displayVer(st.PendingOldResVer))
 	}
 
 	appRes, appSent := s.checkAppVersions(ctx, &st, checkedAt)
 
-	s.logger.Printf("[check] checking latest RES-VER...")
+	s.logger.Printf("%s checking latest RES-VER...", tag)
 	rv, err := s.fetcher.CheckResourceVersion(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("check resource version: %w", err)
 	}
-	s.logger.Printf("[check] server returned RES-VER=%s", rv.ResourceVersion)
+	s.logger.Printf("%s server returned RES-VER=%s", tag, rv.ResourceVersion)
 
 	hasBaseline, err := fileExists(s.cfg.MasterDBPath)
 	if err != nil {
@@ -398,8 +472,8 @@ func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 			return nil, err
 		}
 		if manifestRes == nil {
-			s.logger.Printf("[check] RES-VER=%s matches local baseline; skipping manifest and database fetches",
-				rv.ResourceVersion)
+			s.logger.Printf("%s RES-VER=%s matches local baseline; skipping manifest and database fetches",
+				tag, rv.ResourceVersion)
 		}
 		return &CheckResult{
 			CheckedAt:       checkedAt,
@@ -413,17 +487,17 @@ func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 	}
 
 	if !hasBaseline {
-		s.logger.Printf("[check] no baseline master.mdb at %q; downloading initial baseline...", s.cfg.MasterDBPath)
+		s.logger.Printf("%s no baseline master.mdb at %q; downloading initial baseline...", tag, s.cfg.MasterDBPath)
 		if _, err := s.resolveAndDownload(ctx, rv, s.cfg.MasterDBPath); err != nil {
 			return nil, fmt.Errorf("download initial baseline master.mdb: %w", err)
 		}
 		st.LastResVer = rv.ResourceVersion
 		st.PendingOldResVer = ""
-		if err := SaveStateAtomic(s.cfg.StatePath, st); err != nil {
+		if err := s.saveState(st); err != nil {
 			return nil, err
 		}
-		s.logger.Printf("[check] baseline saved to %q and state updated (%s = %s)",
-			s.cfg.MasterDBPath, s.cfg.StatePath, rv.ResourceVersion)
+		s.logger.Printf("%s baseline saved to %q and state updated (%s = %s)",
+			tag, s.cfg.MasterDBPath, s.stateDisplayPath(), rv.ResourceVersion)
 		manifestRes, err := s.syncManifestDBIfNeeded(ctx, rv)
 		if err != nil {
 			return nil, err
@@ -448,19 +522,20 @@ func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 		_ = os.Remove(stagingPath)
 	}()
 
-	s.logger.Printf("[check] new RES-VER detected (%s -> %s)", displayVer(oldResVer), rv.ResourceVersion)
+	s.logger.Printf("%s new RES-VER detected (%s -> %s)", tag, displayVer(oldResVer), rv.ResourceVersion)
 	info, err := s.resolveAndDownload(ctx, rv, stagingPath)
 	if err != nil {
 		return nil, fmt.Errorf("download new master.mdb: %w", err)
 	}
 
-	s.logger.Printf("[check] download complete; computing diff (%q vs %q)...",
-		s.cfg.MasterDBPath, stagingPath)
+	s.logger.Printf("%s download complete; computing diff (%q vs %q)...",
+		tag, s.cfg.MasterDBPath, stagingPath)
 	diff, err := mdbdiff.DiffFiles(s.cfg.MasterDBPath, stagingPath)
 	if err != nil {
 		return nil, fmt.Errorf("diff master.mdb: %w", err)
 	}
-	s.logger.Printf("[check] diff complete: %d table(s) changed, campaign_data (+%d / -%d / ~%d), announce_data (+%d / -%d / ~%d), single_mode_scenario (+%d / -%d / ~%d), champions_schedule (+%d / -%d / ~%d), story_event_data (+%d / -%d / ~%d)",
+	s.logger.Printf("%s diff complete: %d table(s) changed, campaign_data (+%d / -%d / ~%d), announce_data (+%d / -%d / ~%d), single_mode_scenario (+%d / -%d / ~%d), champions_schedule (+%d / -%d / ~%d), story_event_data (+%d / -%d / ~%d)",
+		tag,
 		len(diff.Tables),
 		len(diff.Campaign.Added), len(diff.Campaign.Deleted), len(diff.Campaign.Changed),
 		len(diff.Announce.Added), len(diff.Announce.Deleted), len(diff.Announce.Changed),
@@ -469,7 +544,7 @@ func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 		len(diff.StoryEvent.Added), len(diff.StoryEvent.Deleted), len(diff.StoryEvent.Changed))
 	if s.cfg.Verbose {
 		for _, td := range diff.Tables {
-			s.logger.Printf("[check]   table %s: +%d / -%d / ~%d", td.Table, td.Added, td.Deleted, td.Changed)
+			s.logger.Printf("%s   table %s: +%d / -%d / ~%d", tag, td.Table, td.Added, td.Deleted, td.Changed)
 		}
 	}
 
@@ -479,8 +554,8 @@ func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 	}
 
 	sent := append([]string(nil), appSent...)
-	summaryMsg := notify.FormatSummaryMessage(oldResVer, info.ResourceVersion, diff)
-	s.logger.Printf("[check] sending summary notification (%d chars)...", len(summaryMsg))
+	summaryMsg := notify.FormatSummaryMessageForServer(s.cfg.Server, oldResVer, info.ResourceVersion, diff)
+	s.logger.Printf("%s sending summary notification (%d chars)...", tag, len(summaryMsg))
 	if err := s.notifier.SendMessage(ctx, summaryMsg); err != nil {
 		return nil, fmt.Errorf("send summary notification: %w", err)
 	}
@@ -488,10 +563,10 @@ func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 
 	sendOptional := func(label, msg string, ok bool) error {
 		if !ok {
-			s.logger.Printf("[check] no %s changes; skipping notification", label)
+			s.logger.Printf("%s no %s changes; skipping notification", tag, label)
 			return nil
 		}
-		s.logger.Printf("[check] sending %s notification (%d chars)...", label, len(msg))
+		s.logger.Printf("%s sending %s notification (%d chars)...", tag, label, len(msg))
 		if err := s.notifier.SendMessage(ctx, msg); err != nil {
 			return fmt.Errorf("send %s notification: %w", label, err)
 		}
@@ -499,12 +574,12 @@ func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 		return nil
 	}
 
-	campaignMsg, campaignOK := notify.FormatCampaignAndAnnounceMessage(diff.Campaign, diff.Announce, checkedAt)
+	campaignMsg, campaignOK := notify.FormatCampaignAndAnnounceMessageForServer(s.cfg.Server, diff.Campaign, diff.Announce, checkedAt)
 	if err := sendOptional("active campaign_data/announce_data", campaignMsg, campaignOK); err != nil {
 		return nil, err
 	}
 
-	scheduleMsg, scheduleOK := notify.FormatScheduleMessage(diff.Scenario, diff.Champions, diff.StoryEvent, checkedAt)
+	scheduleMsg, scheduleOK := notify.FormatScheduleMessageForServer(s.cfg.Server, diff.Scenario, diff.Champions, diff.StoryEvent, checkedAt)
 	if err := sendOptional("single_mode_scenario/champions_schedule", scheduleMsg, scheduleOK); err != nil {
 		return nil, err
 	}
@@ -518,11 +593,11 @@ func (s *Service) RunOnce(ctx context.Context) (*CheckResult, error) {
 	}
 	st.LastResVer = info.ResourceVersion
 	st.PendingOldResVer = ""
-	if err := SaveStateAtomic(s.cfg.StatePath, st); err != nil {
+	if err := s.saveState(st); err != nil {
 		return nil, err
 	}
-	s.logger.Printf("[check] promoted %q -> %q and saved state (%s = %s)",
-		stagingPath, s.cfg.MasterDBPath, s.cfg.StatePath, info.ResourceVersion)
+	s.logger.Printf("%s promoted %q -> %q and saved state (%s = %s)",
+		tag, stagingPath, s.cfg.MasterDBPath, s.stateDisplayPath(), info.ResourceVersion)
 
 	return &CheckResult{
 		CheckedAt:       checkedAt,
@@ -541,7 +616,8 @@ func (s *Service) checkAppVersions(ctx context.Context, st *State, checkedAt tim
 		return nil, nil
 	}
 
-	s.logger.Printf("[app-check] checking app versions across %s...", strings.Join(appver.SupportedPlatforms, ", "))
+	appTag := s.appCheckTag()
+	s.logger.Printf("%s checking app versions across %s...", appTag, strings.Join(appver.SupportedPlatforms, ", "))
 	check := s.appChecker.CheckAll(ctx)
 	if check == nil {
 		return nil, nil
@@ -553,7 +629,7 @@ func (s *Service) checkAppVersions(ctx context.Context, st *State, checkedAt tim
 		for _, platform := range appver.SupportedPlatforms {
 			if err, ok := check.Errors[platform]; ok && err != nil {
 				out.Errors[platform] = err
-				s.logger.Printf("[app-check] %s check failed: %v", platform, err)
+				s.logger.Printf("%s %s check failed: %v", appTag, platform, err)
 			}
 		}
 		for platform, err := range check.Errors {
@@ -562,31 +638,34 @@ func (s *Service) checkAppVersions(ctx context.Context, st *State, checkedAt tim
 			}
 			if _, seen := out.Errors[platform]; !seen {
 				out.Errors[platform] = err
-				s.logger.Printf("[app-check] %s check failed: %v", platform, err)
+				s.logger.Printf("%s %s check failed: %v", appTag, platform, err)
 			}
 		}
 	}
 
-	// Auto-sync savedata.json app_ver forward from the highest Android/iOS semver.
-	var semverCandidates []string
-	if info, ok := check.Versions[appver.PlatformAndroid]; ok && strings.TrimSpace(info.Version) != "" {
-		semverCandidates = append(semverCandidates, info.Version)
-	}
-	if info, ok := check.Versions[appver.PlatformIOS]; ok && strings.TrimSpace(info.Version) != "" {
-		semverCandidates = append(semverCandidates, info.Version)
-	}
-	if highest := appver.HighestSemVer(semverCandidates...); highest != "" {
-		curAppVer := strings.TrimSpace(s.store.Data().AppVer)
-		cmp, ok := appver.CompareSemVer(highest, curAppVer)
-		if (ok && cmp > 0) || (!ok && curAppVer == "") {
-			if err := s.store.Update(func(d *savedata.Data) error {
-				d.AppVer = highest
-				return nil
-			}); err != nil {
-				s.logger.Printf("[app-check] failed to update savedata app_ver to %s: %v", highest, err)
-			} else {
-				out.SavedAppVer = highest
-				s.logger.Printf("[app-check] updated savedata app_ver: %s -> %s", displayVer(curAppVer), highest)
+	// Auto-sync client.app_ver forward from the highest Android/iOS semver only when enabled (EN).
+	// Disabled for JP where Coneshell 0x74 APP-VER stays strictly pinned to JP_APP_VER in .env.
+	if s.autoSyncAppVer {
+		var semverCandidates []string
+		if info, ok := check.Versions[appver.PlatformAndroid]; ok && strings.TrimSpace(info.Version) != "" {
+			semverCandidates = append(semverCandidates, info.Version)
+		}
+		if info, ok := check.Versions[appver.PlatformIOS]; ok && strings.TrimSpace(info.Version) != "" {
+			semverCandidates = append(semverCandidates, info.Version)
+		}
+		if highest := appver.HighestSemVer(semverCandidates...); highest != "" {
+			curAppVer := strings.TrimSpace(s.store.Data().AppVer)
+			cmp, ok := appver.CompareSemVer(highest, curAppVer)
+			if (ok && cmp > 0) || (!ok && curAppVer == "") {
+				if err := s.store.Update(func(d *savedata.Data) error {
+					d.AppVer = highest
+					return nil
+				}); err != nil {
+					s.logger.Printf("%s failed to update savedata app_ver to %s: %v", appTag, highest, err)
+				} else {
+					out.SavedAppVer = highest
+					s.logger.Printf("%s updated savedata app_ver: %s -> %s", appTag, displayVer(curAppVer), highest)
+				}
 			}
 		}
 	}
@@ -611,7 +690,7 @@ func (s *Service) checkAppVersions(ctx context.Context, st *State, checkedAt tim
 		if !existed || prevID == "" {
 			initStates[platform] = nextState
 			out.Initialized = append(out.Initialized, platform)
-			s.logger.Printf("[app-check] initialized %s baseline at %s", platform, info.DisplayVersion())
+			s.logger.Printf("%s initialized %s baseline at %s", appTag, platform, info.DisplayVersion())
 			continue
 		}
 
@@ -620,8 +699,8 @@ func (s *Service) checkAppVersions(ctx context.Context, st *State, checkedAt tim
 				continue
 			}
 			if prev.UpdatedAt > 0 && !info.UpdatedAt.IsZero() && info.UpdatedAt.Unix() < prev.UpdatedAt {
-				s.logger.Printf("[app-check] ignoring older Windows build %s (updated %d < stored %d)",
-					info.BuildID, info.UpdatedAt.Unix(), prev.UpdatedAt)
+				s.logger.Printf("%s ignoring older Windows build %s (updated %d < stored %d)",
+					appTag, info.BuildID, info.UpdatedAt.Unix(), prev.UpdatedAt)
 				continue
 			}
 			updates = append(updates, appver.Update{
@@ -638,8 +717,8 @@ func (s *Service) checkAppVersions(ctx context.Context, st *State, checkedAt tim
 		}
 		if cmp, valid := appver.CompareSemVer(info.Version, prev.Version); valid {
 			if cmp < 0 {
-				s.logger.Printf("[app-check] ignoring older %s version %s < stored %s",
-					platform, info.Version, prev.Version)
+				s.logger.Printf("%s ignoring older %s version %s < stored %s",
+					appTag, platform, info.Version, prev.Version)
 				continue
 			}
 			if cmp == 0 {
@@ -665,15 +744,15 @@ func (s *Service) checkAppVersions(ctx context.Context, st *State, checkedAt tim
 
 	var sent []string
 	if len(updates) > 0 {
-		msg, ok := notify.FormatAppVersionUpdateMessage(updates)
+		msg, ok := notify.FormatAppVersionUpdateMessageForServer(s.cfg.Server, updates)
 		if ok {
-			s.logger.Printf("[app-check] sending app update notification for %d platform(s) (%d chars)...",
-				len(updates), len(msg))
+			s.logger.Printf("%s sending app update notification for %d platform(s) (%d chars)...",
+				appTag, len(updates), len(msg))
 			if err := s.notifier.SendMessage(ctx, msg); err != nil {
-				s.logger.Printf("[app-check] failed to send app update notification: %v", err)
+				s.logger.Printf("%s failed to send app update notification: %v", appTag, err)
 				if len(initStates) > 0 {
-					if saveErr := SaveStateAtomic(s.cfg.StatePath, *st); saveErr != nil {
-						s.logger.Printf("[app-check] failed to save initialized app baselines: %v", saveErr)
+					if saveErr := s.saveState(*st); saveErr != nil {
+						s.logger.Printf("%s failed to save initialized app baselines: %v", appTag, saveErr)
 					}
 				}
 				return out, nil
@@ -692,15 +771,15 @@ func (s *Service) checkAppVersions(ctx context.Context, st *State, checkedAt tim
 		for platform, next := range updatedStates {
 			st.AppVersions[platform] = next
 		}
-		if err := SaveStateAtomic(s.cfg.StatePath, *st); err != nil {
-			s.logger.Printf("[app-check] failed to persist updated app versions: %v", err)
+		if err := s.saveState(*st); err != nil {
+			s.logger.Printf("%s failed to persist updated app versions: %v", appTag, err)
 		}
 		return out, sent
 	}
 
 	if len(initStates) > 0 {
-		if err := SaveStateAtomic(s.cfg.StatePath, *st); err != nil {
-			s.logger.Printf("[app-check] failed to persist initialized app baselines: %v", err)
+		if err := s.saveState(*st); err != nil {
+			s.logger.Printf("%s failed to persist initialized app baselines: %v", appTag, err)
 		}
 	}
 
@@ -746,20 +825,20 @@ func (s *Service) syncManifestDBIfNeeded(ctx context.Context, rv *masterdb.Resou
 				return nil, fmt.Errorf("backfill manifest size breakdown %q: %w", s.manifestDBPath, err)
 			}
 			if backfilled {
-				s.logger.Printf("[check] backfilled manifest size breakdown in %q%s",
-					s.manifestDBPath, formatManifestSizeSummarySuffix(bd))
+				s.logger.Printf("%s backfilled manifest size breakdown in %q%s",
+					s.checkTag(), s.manifestDBPath, formatManifestSizeSummarySuffix(bd))
 			}
 		}
 		return nil, nil
 	}
-	s.logger.Printf("[check] syncing manifest database %q for RES-VER=%s...", s.manifestDBPath, rv.ResourceVersion)
+	s.logger.Printf("%s syncing manifest database %q for RES-VER=%s...", s.checkTag(), s.manifestDBPath, rv.ResourceVersion)
 	res, err := s.manifestSyncer.Sync(ctx, s.manifestDBPath, rv)
 	if err != nil {
 		return nil, fmt.Errorf("sync manifest db %q: %w", s.manifestDBPath, err)
 	}
 	if res != nil {
-		s.logger.Printf("[check] manifest database synced (res_ver=%s, created=%v, manifests=%d fetched/%d skipped, rows +%d / ~%d / -%d%s)",
-			res.ResourceVersion, res.Created, res.FetchedManifests, res.SkippedManifests, res.Added, res.Updated, res.Deleted,
+		s.logger.Printf("%s manifest database synced (res_ver=%s, created=%v, manifests=%d fetched/%d skipped, rows +%d / ~%d / -%d%s)",
+			s.checkTag(), res.ResourceVersion, res.Created, res.FetchedManifests, res.SkippedManifests, res.Added, res.Updated, res.Deleted,
 			formatManifestSizeSummarySuffix(res.SizeBreakdown))
 	}
 	return res, nil
@@ -793,15 +872,16 @@ func formatManifestSizeSummarySuffix(bd *manifestdb.SizeBreakdown) string {
 }
 
 func (s *Service) resolveAndDownload(ctx context.Context, rv *masterdb.ResourceVersionInfo, dstPath string) (*masterdb.MasterInfo, error) {
-	s.logger.Printf("[check] resolving manifest chain for RES-VER=%s...", rv.ResourceVersion)
+	tag := s.checkTag()
+	s.logger.Printf("%s resolving manifest chain for RES-VER=%s...", tag, rv.ResourceVersion)
 	info, err := s.fetcher.ResolveManifest(ctx, rv)
 	if err != nil {
 		return nil, err
 	}
-	s.logger.Printf("[check] manifest resolved (platform=%s, compressed_size=%d bytes); downloading to %q...",
-		info.Platform, info.CompressedSize, dstPath)
+	s.logger.Printf("%s manifest resolved (platform=%s, compressed_size=%d bytes); downloading to %q...",
+		tag, info.Platform, info.CompressedSize, dstPath)
 	if s.cfg.Verbose && info.URL != "" {
-		s.logger.Printf("[check] master.mdb.lz4 hash=%s url=%s", info.HashName, info.URL)
+		s.logger.Printf("%s master.mdb.lz4 hash=%s url=%s", tag, info.HashName, info.URL)
 	}
 	if err := s.fetcher.DownloadMasterInfo(ctx, info, dstPath); err != nil {
 		return nil, err

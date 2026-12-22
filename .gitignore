@@ -1,6 +1,7 @@
 .env
 savedata.json
 data/
+tmp/
 *.mdb
 *.tmp
 *.log

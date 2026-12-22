@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"kudapan_lokal/internal/server"
 )
 
 const (
@@ -26,10 +28,27 @@ const (
 	DefaultSteamDepotID = "3224771"
 	// DefaultAndroidPackageID is the Google Play package ID for Umamusume: Pretty Derby (Global).
 	DefaultAndroidPackageID = "com.cygames.umamusume"
+	// DefaultAndroidCountry is the default Google Play storefront country code (gl).
+	DefaultAndroidCountry = "us"
+	// DefaultAndroidLang is the default Google Play storefront language code (hl).
+	DefaultAndroidLang = "en"
 	// DefaultIOSAppID is the Apple App Store track ID for Umamusume: Pretty Derby (Global).
 	DefaultIOSAppID = "6480433538"
 	// DefaultIOSCountry is the App Store storefront country code used for iTunes Lookup.
 	DefaultIOSCountry = "us"
+
+	// DefaultJPSteamAppID is the Steam AppID for Umamusume: Pretty Derby (Japan).
+	DefaultJPSteamAppID = "3564400"
+	// DefaultJPSteamDepotID is the Windows Steam depot ID for Umamusume: Pretty Derby (Japan).
+	DefaultJPSteamDepotID = "3564401"
+	// DefaultJPAndroidPackageID is the Google Play package ID for Umamusume: Pretty Derby (Japan).
+	DefaultJPAndroidPackageID = "jp.co.cygames.umamusume"
+	// DefaultJPAndroidCountry is the Google Play country code (gl) for Japan.
+	DefaultJPAndroidCountry = "jp"
+	// DefaultJPIOSAppID is the Apple App Store track ID for Umamusume: Pretty Derby (Japan).
+	DefaultJPIOSAppID = "1325457827"
+	// DefaultJPIOSCountry is the App Store country code for Japan.
+	DefaultJPIOSCountry = "jp"
 
 	// DefaultSteamAPIBaseURL is the default SteamCMD info API base URL.
 	DefaultSteamAPIBaseURL = "https://api.steamcmd.net/v1/info"
@@ -152,6 +171,8 @@ type Checker struct {
 	steamAppID        string
 	steamDepotID      string
 	androidPackageID  string
+	androidCountry    string
+	androidLang       string
 	iosAppID          string
 	iosCountry        string
 }
@@ -238,6 +259,24 @@ func WithAndroidPackageID(packageID string) Option {
 	}
 }
 
+// WithAndroidCountry overrides the Google Play storefront country code (gl query parameter).
+func WithAndroidCountry(country string) Option {
+	return func(c *Checker) {
+		if s := strings.TrimSpace(country); s != "" {
+			c.androidCountry = s
+		}
+	}
+}
+
+// WithAndroidLang overrides the Google Play storefront language code (hl query parameter).
+func WithAndroidLang(lang string) Option {
+	return func(c *Checker) {
+		if s := strings.TrimSpace(lang); s != "" {
+			c.androidLang = s
+		}
+	}
+}
+
 // WithIOSAppID overrides the Apple App Store track ID checked for iOS.
 func WithIOSAppID(appID string) Option {
 	return func(c *Checker) {
@@ -256,7 +295,7 @@ func WithIOSCountry(country string) Option {
 	}
 }
 
-// NewChecker constructs a multi-platform app version Checker.
+// NewChecker constructs a multi-platform app version Checker for Global (EN).
 func NewChecker(opts ...Option) *Checker {
 	c := &Checker{
 		httpClient:        &http.Client{Timeout: defaultHTTPTimeout},
@@ -267,6 +306,8 @@ func NewChecker(opts ...Option) *Checker {
 		steamAppID:        DefaultSteamAppID,
 		steamDepotID:      DefaultSteamDepotID,
 		androidPackageID:  DefaultAndroidPackageID,
+		androidCountry:    DefaultAndroidCountry,
+		androidLang:       DefaultAndroidLang,
 		iosAppID:          DefaultIOSAppID,
 		iosCountry:        DefaultIOSCountry,
 	}
@@ -276,6 +317,27 @@ func NewChecker(opts ...Option) *Checker {
 		}
 	}
 	return c
+}
+
+// NewCheckerForServer constructs a multi-platform app version Checker configured
+// for srv (EN or JP storefront IDs and region codes) before applying opts.
+func NewCheckerForServer(srv server.ID, opts ...Option) *Checker {
+	var baseOpts []Option
+	if srv == server.JP {
+		baseOpts = []Option{
+			WithSteamAppID(DefaultJPSteamAppID),
+			WithSteamDepotID(DefaultJPSteamDepotID),
+			WithAndroidPackageID(DefaultJPAndroidPackageID),
+			WithAndroidCountry(DefaultJPAndroidCountry),
+			WithAndroidLang(DefaultAndroidLang),
+			WithIOSAppID(DefaultJPIOSAppID),
+			WithIOSCountry(DefaultJPIOSCountry),
+		}
+	}
+	allOpts := make([]Option, 0, len(baseOpts)+len(opts))
+	allOpts = append(allOpts, baseOpts...)
+	allOpts = append(allOpts, opts...)
+	return NewChecker(allOpts...)
 }
 
 func (c *Checker) logf(format string, args ...any) {

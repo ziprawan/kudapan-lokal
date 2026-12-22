@@ -32,8 +32,16 @@ func (c *Checker) CheckAndroid(ctx context.Context) (VersionInfo, error) {
 	}
 	q := u.Query()
 	q.Set("id", c.androidPackageID)
-	q.Set("hl", "en")
-	q.Set("gl", "us")
+	hl := c.androidLang
+	if hl == "" {
+		hl = DefaultAndroidLang
+	}
+	gl := c.androidCountry
+	if gl == "" {
+		gl = DefaultAndroidCountry
+	}
+	q.Set("hl", hl)
+	q.Set("gl", gl)
 	u.RawQuery = q.Encode()
 
 	endpoint := u.String()

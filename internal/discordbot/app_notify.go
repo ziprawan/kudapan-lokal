@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"kudapan_lokal/internal/appver"
+	"kudapan_lokal/internal/server"
 )
 
 const maxDiscordAppNotesRunes = 500
@@ -17,6 +18,12 @@ const maxDiscordAppNotesRunes = 500
 // or more platform app version updates ordered canonically (Windows, Android, iOS).
 // Returns ("", false) when updates is empty.
 func FormatAppVersionUpdateMessage(updates []appver.Update, roleID string) (string, bool) {
+	return FormatAppVersionUpdateMessageForServer("", updates, roleID)
+}
+
+// FormatAppVersionUpdateMessageForServer formats a Discord app version update
+// notification prefixed with srv.Tag() when srv is valid.
+func FormatAppVersionUpdateMessageForServer(srv server.ID, updates []appver.Update, roleID string) (string, bool) {
 	if len(updates) == 0 {
 		return "", false
 	}
@@ -73,17 +80,48 @@ func FormatAppVersionUpdateMessage(updates []appver.Update, roleID string) (stri
 	if roleID := strings.TrimSpace(roleID); roleID != "" {
 		fmt.Fprintf(&sb, "<@&%s>\n", roleID)
 	}
-	sb.WriteString("# App Version Update Detected!\n\n")
+	if srv.Valid() {
+		fmt.Fprintf(&sb, "# %s App Version Update Detected!\n\n", srv.Tag())
+	} else {
+		sb.WriteString("# App Version Update Detected!\n\n")
+	}
 	sb.WriteString(strings.Join(sections, "\n\n"))
 	return sb.String(), true
 }
 
-// BroadcastAppVersionUpdate sends the formatted app version update message to
-// all Discord guilds registered via /notify-resource. Per-guild delivery errors
-// are logged and do not abort remaining guilds or fail the primary watcher.
+// BroadcastAppVersionUpdate sends the EN app version update message to all
+// Discord guilds registered for EN via /notify-resource.
 func BroadcastAppVersionUpdate(
 	ctx context.Context,
-	store *Store,
+	store GuildStore,
+	sender MessageSender,
+	updates []appver.Update,
+	logger *log.Logger,
+) int {
+	return broadcastAppVersionUpdate(ctx, server.EN, "", store, sender, updates, logger)
+}
+
+// BroadcastAppVersionUpdateForServer sends the server-tagged app version update
+// message to all Discord guilds registered for srv via /notify-resource.
+func BroadcastAppVersionUpdateForServer(
+	ctx context.Context,
+	srv server.ID,
+	store GuildStore,
+	sender MessageSender,
+	updates []appver.Update,
+	logger *log.Logger,
+) int {
+	if !srv.Valid() {
+		srv = server.EN
+	}
+	return broadcastAppVersionUpdate(ctx, srv, srv, store, sender, updates, logger)
+}
+
+func broadcastAppVersionUpdate(
+	ctx context.Context,
+	querySrv server.ID,
+	tagSrv server.ID,
+	store GuildStore,
 	sender MessageSender,
 	updates []appver.Update,
 	logger *log.Logger,
@@ -94,13 +132,13 @@ func BroadcastAppVersionUpdate(
 	if logger == nil {
 		logger = log.Default()
 	}
-	if _, ok := FormatAppVersionUpdateMessage(updates, ""); !ok {
+	if _, ok := FormatAppVersionUpdateMessageForServer(tagSrv, updates, ""); !ok {
 		return 0
 	}
 
-	guilds, err := store.ListResourceGuilds(ctx)
+	guilds, err := store.ListDiscordResourceGuilds(ctx, querySrv)
 	if err != nil {
-		logger.Printf("[discord-app] list resource guilds failed: %v", err)
+		logger.Printf("[%s/discord-app] list resource guilds failed: %v", querySrv, err)
 		return 0
 	}
 	if len(guilds) == 0 {
@@ -109,17 +147,17 @@ func BroadcastAppVersionUpdate(
 
 	sent := 0
 	for _, g := range guilds {
-		msg, ok := FormatAppVersionUpdateMessage(updates, g.RoleID)
+		msg, ok := FormatAppVersionUpdateMessageForServer(tagSrv, updates, g.RoleID)
 		if !ok {
 			continue
 		}
 		if err := sender.SendChannelMessage(ctx, g.ChannelID, msg, g.RoleID); err != nil {
-			logger.Printf("[discord-app] failed to notify guild %q channel %q: %v", g.GuildID, g.ChannelID, err)
+			logger.Printf("[%s/discord-app] failed to notify guild %q channel %q: %v", querySrv, g.GuildID, g.ChannelID, err)
 			continue
 		}
 		sent++
 	}
-	logger.Printf("[discord-app] sent app version update notification to %d/%d guild(s)", sent, len(guilds))
+	logger.Printf("[%s/discord-app] sent app version update notification to %d/%d guild(s)", querySrv, sent, len(guilds))
 	return sent
 }
 

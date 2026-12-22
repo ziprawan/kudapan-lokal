@@ -16,7 +16,7 @@ import (
 
 const (
 	// DefaultDBPath is the default location for the SQLite manifest database.
-	DefaultDBPath = "data/manifest.db"
+	DefaultDBPath = "data/en/manifest.db"
 
 	PlatformWindows = "Windows"
 	PlatformAndroid = "Android"

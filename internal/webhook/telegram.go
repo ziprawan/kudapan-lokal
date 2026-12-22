@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // ChatSender sends a Telegram text message to an arbitrary chat ID.
@@ -24,11 +25,12 @@ type TelegramUpdate struct {
 
 // TelegramMessage represents a Telegram message within an update.
 type TelegramMessage struct {
-	MessageID int64         `json:"message_id"`
-	From      *TelegramUser `json:"from,omitempty"`
-	Chat      TelegramChat  `json:"chat"`
-	Date      int64         `json:"date"`
-	Text      string        `json:"text,omitempty"`
+	MessageID  int64         `json:"message_id"`
+	From       *TelegramUser `json:"from,omitempty"`
+	SenderChat *TelegramChat `json:"sender_chat,omitempty"`
+	Chat       TelegramChat  `json:"chat"`
+	Date       int64         `json:"date"`
+	Text       string        `json:"text,omitempty"`
 }
 
 // TelegramUser represents the sender of a Telegram message.
@@ -157,12 +159,25 @@ func (h *TelegramHandler) handleDefault(ctx context.Context, update TelegramUpda
 	return nil
 }
 
-func parseTelegramCommand(text string) string {
+// ParseTelegramCommandAndArgs extracts a slash command (lowercased and stripped
+// of any @BotUsername suffix) and its trimmed trailing argument string.
+func ParseTelegramCommandAndArgs(text string) (cmd string, args string) {
 	trimmed := strings.TrimSpace(text)
 	if !strings.HasPrefix(trimmed, "/") {
-		return ""
+		return "", ""
 	}
-	cmd, _, _ := strings.Cut(trimmed, " ")
+	splitIdx := strings.IndexFunc(trimmed, unicode.IsSpace)
+	if splitIdx >= 0 {
+		cmd = trimmed[:splitIdx]
+		args = strings.TrimSpace(trimmed[splitIdx:])
+	} else {
+		cmd = trimmed
+	}
 	cmd, _, _ = strings.Cut(cmd, "@")
+	return strings.ToLower(cmd), args
+}
+
+func parseTelegramCommand(text string) string {
+	cmd, _ := ParseTelegramCommandAndArgs(text)
 	return cmd
 }
