@@ -18,30 +18,41 @@ func TestFormatSummaryMessage(t *testing.T) {
 	diff := &mdbdiff.DiffResult{
 		Tables: []mdbdiff.TableDiff{
 			{Table: "campaign_data", Added: 1, Deleted: 2, Changed: 3},
-			{Table: "text_data", Added: 4, Deleted: 0, Changed: 1},
 			{Table: "card_data", Added: 5, Deleted: 0, Changed: 0},
-			{Table: "skill_data", Added: 0, Deleted: 6, Changed: 0},
+			{Table: "empty_new_table", Status: mdbdiff.TableAdded, Added: 0},
+			{Table: "empty_removed_table", Status: mdbdiff.TableRemoved, Deleted: 0},
+			{Table: "escaped_<table>", Status: mdbdiff.TableAdded, Added: 2},
 			{Table: "item_data", Added: 0, Deleted: 0, Changed: 7},
+			{Table: "new_table", Status: mdbdiff.TableAdded, Added: 10},
+			{Table: "removed_table", Status: mdbdiff.TableRemoved, Deleted: 4},
+			{Table: "skill_data", Added: 0, Deleted: 6, Changed: 0},
+			{Table: "text_data", Added: 4, Deleted: 0, Changed: 1},
+			{Table: "unchanged_tbl", Status: mdbdiff.TableChanged},
 		},
 	}
 
 	msg := FormatSummaryMessage("10008320", "10008790", diff)
-	for _, want := range []string{
-		"campaign_data:\n  1 add(s), 2 del(s), 3 change(s)",
-		"text_data:\n  4 add(s), 1 change(s)",
-		"card_data:\n  5 add(s)",
-		"skill_data:\n  6 del(s)",
-		"item_data:\n  7 change(s)",
-	} {
-		if !strings.Contains(msg, want) {
-			t.Fatalf("summary message missing %q:\n%s", want, msg)
+	want := strings.Join([]string{
+		"<b>master.mdb updated</b> (<code>10008320</code> -> <code>10008790</code>)",
+		"",
+		"~ campaign_data (+1, -2, ~3)",
+		"~ card_data (+5)",
+		"+ empty_new_table",
+		"- empty_removed_table",
+		"+ escaped_&lt;table&gt;",
+		"~ item_data (~7)",
+		"+ new_table",
+		"- removed_table",
+		"~ skill_data (-6)",
+		"~ text_data (+4, ~1)",
+	}, "\n")
+	if msg != want {
+		t.Fatalf("FormatSummaryMessage() mismatch:\ngot:\n%s\n\nwant:\n%s", msg, want)
+	}
+	for _, forbidden := range []string{"+0", "-0", "~0", "unchanged_tbl"} {
+		if strings.Contains(msg, forbidden) {
+			t.Errorf("summary message must omit %q:\n%s", forbidden, msg)
 		}
-	}
-	if strings.Contains(msg, "0 add(s)") || strings.Contains(msg, "0 del(s)") || strings.Contains(msg, "0 change(s)") {
-		t.Errorf("summary message must omit zero counts:\n%s", msg)
-	}
-	if !strings.Contains(msg, "10008320") || !strings.Contains(msg, "10008790") {
-		t.Errorf("summary message missing versions:\n%s", msg)
 	}
 
 	emptyMsg := FormatSummaryMessage("10008700", "10008790", &mdbdiff.DiffResult{})

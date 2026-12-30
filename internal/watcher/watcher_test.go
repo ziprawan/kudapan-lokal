@@ -140,7 +140,7 @@ func TestWatcherSeedDiffRetryAndSkip(t *testing.T) {
 	if len(res.SentMessages) != 2 {
 		t.Fatalf("sent %d messages, want 2: %v", len(res.SentMessages), res.SentMessages)
 	}
-	if !strings.Contains(res.SentMessages[0], "campaign_data:\n  1 add(s)") {
+	if !strings.Contains(res.SentMessages[0], "~ campaign_data (+1)") {
 		t.Errorf("unexpected summary message:\n%s", res.SentMessages[0])
 	}
 	if !strings.Contains(res.SentMessages[1], "Winter Campaign") ||

@@ -51,7 +51,7 @@
 ## Formatting & Delivery Details
 
 ### Three-Message `master.mdb` Report Layout
-1. **Message 1 (`FormatSummaryMessage`)**: Always sent on `RES-VER` updates; shows `oldResVer -> newResVer` and non-zero per-table `add(s) / del(s) / change(s)` counts (or `"No changes in master.mdb."`).
+1. **Message 1 (`FormatSummaryMessage`)**: Always sent on `RES-VER` updates; shows `oldResVer -> newResVer` and compact single-line entries (`+ table`, `- table`, or `~ table (+A, -D, ~C)` omitting zero row counts, or `"No changes in master.mdb."`).
 2. **Message 2 (`FormatCampaignAndAnnounceMessage`)**: Sent only when non-empty; groups `[Added]`, `[Deleted]`, and `[Changed]` entries for `campaign_data` (using `CampaignEvent.DisplayText()`) and `announce_data` (with banner type).
 3. **Message 3 (`FormatScheduleMessage`)**: Sent only when non-empty; renders `single_mode_scenario` (with max stat cap bonuses), `champions_schedule` (with formatted course details), and `story_event_data`.
 

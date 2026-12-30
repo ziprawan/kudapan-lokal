@@ -25,8 +25,9 @@ func serverTagPrefix(srv server.ID) string {
 	return ""
 }
 
-// FormatSummaryMessage formats Message 1: resource version header plus non-zero
-// per-table add/del/change counts.
+// FormatSummaryMessage formats Message 1: resource version header plus compact
+// per-table status lines (`+ table`, `- table`, or `~ table (+A, -D, ~C)` with
+// zero row counts omitted).
 func FormatSummaryMessage(oldResVer, newResVer string, diff *mdbdiff.DiffResult) string {
 	return FormatSummaryMessageForServer("", oldResVer, newResVer, diff)
 }
@@ -46,12 +47,11 @@ func FormatSummaryMessageForServer(srv server.ID, oldResVer, newResVer string, d
 	var body strings.Builder
 	if diff != nil {
 		for _, td := range diff.Tables {
-			parts := formatTableDiffParts(td)
-			if len(parts) == 0 {
+			line, ok := formatTableDiffLine(td)
+			if !ok {
 				continue
 			}
-			fmt.Fprintf(&body, "\n%s:\n  %s",
-				html.EscapeString(td.Table), strings.Join(parts, ", "))
+			fmt.Fprintf(&body, "\n%s", line)
 		}
 	}
 	if body.Len() == 0 {
@@ -63,16 +63,32 @@ func FormatSummaryMessageForServer(srv server.ID, oldResVer, newResVer string, d
 	return sb.String()
 }
 
+func formatTableDiffLine(td mdbdiff.TableDiff) (string, bool) {
+	name := html.EscapeString(td.Table)
+	switch td.Status {
+	case mdbdiff.TableAdded:
+		return "+ " + name, true
+	case mdbdiff.TableRemoved:
+		return "- " + name, true
+	default:
+		parts := formatTableDiffParts(td)
+		if len(parts) == 0 {
+			return "", false
+		}
+		return fmt.Sprintf("~ %s (%s)", name, strings.Join(parts, ", ")), true
+	}
+}
+
 func formatTableDiffParts(td mdbdiff.TableDiff) []string {
 	var parts []string
 	if td.Added > 0 {
-		parts = append(parts, fmt.Sprintf("%d add(s)", td.Added))
+		parts = append(parts, fmt.Sprintf("+%d", td.Added))
 	}
 	if td.Deleted > 0 {
-		parts = append(parts, fmt.Sprintf("%d del(s)", td.Deleted))
+		parts = append(parts, fmt.Sprintf("-%d", td.Deleted))
 	}
 	if td.Changed > 0 {
-		parts = append(parts, fmt.Sprintf("%d change(s)", td.Changed))
+		parts = append(parts, fmt.Sprintf("~%d", td.Changed))
 	}
 	return parts
 }

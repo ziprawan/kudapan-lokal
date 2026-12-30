@@ -19,16 +19,34 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// TableDiff summarizes row-level differences for a single SQLite table.
+// TableStatus classifies whether a table in master.mdb was modified in place,
+// newly added, or completely removed.
+type TableStatus int
+
+const (
+	// TableChanged indicates the table existed in both databases with row-level diffs.
+	TableChanged TableStatus = iota
+	// TableAdded indicates the table exists only in the new database.
+	TableAdded
+	// TableRemoved indicates the table exists only in the old database.
+	TableRemoved
+)
+
+// TableDiff summarizes table-level and row-level differences for a single SQLite table.
 type TableDiff struct {
 	Table   string
+	Status  TableStatus
 	Added   int
 	Deleted int
 	Changed int
 }
 
-// HasChanges reports whether the table has any added, deleted, or changed rows.
+// HasChanges reports whether the table was added, removed, or has any added,
+// deleted, or changed rows.
 func (d TableDiff) HasChanges() bool {
+	if d.Status == TableAdded || d.Status == TableRemoved {
+		return true
+	}
 	return d.Added > 0 || d.Deleted > 0 || d.Changed > 0
 }
 
@@ -120,13 +138,13 @@ func DiffFiles(oldPath, newPath string) (*DiffResult, error) {
 			if err != nil {
 				return nil, fmt.Errorf("count new table %q: %w", table, err)
 			}
-			td = TableDiff{Table: table, Added: cnt}
+			td = TableDiff{Table: table, Status: TableAdded, Added: cnt}
 		case inOld && !inNew:
 			cnt, err := countRows(oldDB, table)
 			if err != nil {
 				return nil, fmt.Errorf("count old table %q: %w", table, err)
 			}
-			td = TableDiff{Table: table, Deleted: cnt}
+			td = TableDiff{Table: table, Status: TableRemoved, Deleted: cnt}
 		default:
 			td, err = diffTable(oldDB, newDB, table)
 			if err != nil {

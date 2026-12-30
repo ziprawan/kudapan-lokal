@@ -19,7 +19,7 @@
 
 | File | Role |
 |---|---|
-| [diff.go](./diff.go) | `DiffFiles`, `DiffResult`, `TableDiff`, SHA-256 equality check, read-only SQLite URI opener, and keyed/keyless table diffing |
+| [diff.go](./diff.go) | `DiffFiles`, `DiffResult`, `TableStatus`, `TableDiff`, SHA-256 equality check, read-only SQLite URI opener, and keyed/keyless table diffing |
 | [campaign.go](./campaign.go) | `CampaignEvent`, `CampaignChange`, `CampaignDiff`, `effect_type_1` custom label templates, and Star Piece reward joins |
 | [announce.go](./announce.go) | `AnnounceEvent`, `AnnounceDiff`, character/support card banner type labels, and `gacha_available` pickup resolution |
 | [schedule.go](./schedule.go) | Generic `EntryDiff[T]`/`EntryChange[T]`, `ScenarioEvent`, `ChampionsScheduleEvent`, `StoryEvent`, course label formatting, and `ChampionsRoundMilestone` queries |
@@ -30,7 +30,8 @@
 ## Core Types & API
 
 ### General Diffing (`diff.go`)
-- `TableDiff` (`Table`, `Added`, `Deleted`, `Changed`; `HasChanges() bool`).
+- `TableStatus` (`TableChanged`, `TableAdded`, `TableRemoved`).
+- `TableDiff` (`Table`, `Status`, `Added`, `Deleted`, `Changed`; `HasChanges() bool` returns `true` for `TableAdded`/`TableRemoved` even with 0 rows, or when any row count is non-zero).
 - `DiffResult` (`Tables`, `Campaign`, `Announce`, `Scenario`, `Champions`, `StoryEvent`; `HasTableChanges() bool`).
 - `DiffFiles(oldPath, newPath string) (*DiffResult, error)`.
 

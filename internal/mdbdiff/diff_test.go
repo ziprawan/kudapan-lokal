@@ -17,6 +17,7 @@ func TestDiffFilesTablesAndCampaigns(t *testing.T) {
 		`CREATE TABLE text_data (id INTEGER NOT NULL, category INTEGER NOT NULL, "index" INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY(category, "index"))`,
 		`CREATE TABLE keyless_tbl (grp INTEGER NOT NULL, val TEXT NOT NULL)`,
 		`CREATE TABLE dropped_tbl (id INTEGER PRIMARY KEY)`,
+		`CREATE TABLE empty_dropped_tbl (id INTEGER PRIMARY KEY)`,
 		`CREATE TABLE campaign_data (campaign_id INTEGER PRIMARY KEY, effect_type_1 INTEGER NOT NULL, effect_value_1 INTEGER NOT NULL, start_time INTEGER NOT NULL, end_time INTEGER NOT NULL)`,
 	}, []string{
 		`INSERT INTO single_pk VALUES (1, 'unchanged'), (2, 'old_name'), (3, 'to_delete')`,
@@ -40,6 +41,7 @@ func TestDiffFilesTablesAndCampaigns(t *testing.T) {
 		`CREATE TABLE text_data (id INTEGER NOT NULL, category INTEGER NOT NULL, "index" INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY(category, "index"))`,
 		`CREATE TABLE keyless_tbl (grp INTEGER NOT NULL, val TEXT NOT NULL)`,
 		`CREATE TABLE added_tbl (id INTEGER PRIMARY KEY)`,
+		`CREATE TABLE empty_added_tbl (id INTEGER PRIMARY KEY)`,
 		`CREATE TABLE campaign_data (campaign_id INTEGER PRIMARY KEY, effect_type_1 INTEGER NOT NULL, effect_value_1 INTEGER NOT NULL, start_time INTEGER NOT NULL, end_time INTEGER NOT NULL)`,
 	}, []string{
 		`INSERT INTO single_pk VALUES (1, 'unchanged'), (2, 'new_name'), (4, 'added')`,
@@ -72,12 +74,14 @@ func TestDiffFilesTablesAndCampaigns(t *testing.T) {
 	}
 
 	wantTables := map[string]TableDiff{
-		"added_tbl":     {Table: "added_tbl", Added: 1},
-		"campaign_data": {Table: "campaign_data", Added: 2, Deleted: 1, Changed: 2},
-		"dropped_tbl":   {Table: "dropped_tbl", Deleted: 2},
-		"keyless_tbl":   {Table: "keyless_tbl", Added: 1, Deleted: 1},
-		"single_pk":     {Table: "single_pk", Added: 1, Deleted: 1, Changed: 1},
-		"text_data":     {Table: "text_data", Added: 2, Deleted: 2},
+		"added_tbl":         {Table: "added_tbl", Status: TableAdded, Added: 1},
+		"campaign_data":     {Table: "campaign_data", Status: TableChanged, Added: 2, Deleted: 1, Changed: 2},
+		"dropped_tbl":       {Table: "dropped_tbl", Status: TableRemoved, Deleted: 2},
+		"empty_added_tbl":   {Table: "empty_added_tbl", Status: TableAdded, Added: 0},
+		"empty_dropped_tbl": {Table: "empty_dropped_tbl", Status: TableRemoved, Deleted: 0},
+		"keyless_tbl":       {Table: "keyless_tbl", Status: TableChanged, Added: 1, Deleted: 1},
+		"single_pk":         {Table: "single_pk", Status: TableChanged, Added: 1, Deleted: 1, Changed: 1},
+		"text_data":         {Table: "text_data", Status: TableChanged, Added: 2, Deleted: 2},
 	}
 	if len(gotTables) != len(wantTables) {
 		t.Fatalf("diff tables count = %d (%+v), want %d (%+v)", len(gotTables), gotTables, len(wantTables), wantTables)
