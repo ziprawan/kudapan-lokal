@@ -2,7 +2,7 @@
 
 ## Summary
 
-The `internal/` directory houses the 16 private Go packages of the `kudapan_lokal` module. Together, these packages implement the multi-server (**Global `en` + Japan `jp`**) Uma Musume: Pretty Derby update watcher, CDN asset manifest indexer, UnityFS asset parser, pre-decrypted bundle cache loader, `master.mdb` SQLite differ, multi-platform app storefront monitor, and dynamic Telegram/Discord subscription and webhook services orchestrated by [cmd/bot/main.go](../cmd/bot/main.go).
+The `internal/` directory houses the 17 private Go packages of the `kudapan_lokal` module. Together, these packages implement the multi-server (**Global `en` + Japan `jp`**) Uma Musume: Pretty Derby update watcher, CDN asset manifest indexer, UnityFS asset parser, pre-decrypted bundle cache loader, `master.mdb` SQLite differ, multi-platform app storefront monitor, and dynamic Telegram/Discord subscription and webhook services orchestrated by [cmd/bot/main.go](../cmd/bot/main.go).
 
 ---
 
@@ -16,8 +16,9 @@ The `internal/` directory houses the 16 private Go packages of the `kudapan_loka
 | [umaclient](./umaclient/README.md) | Global AES-256-CBC/PKCS#7 client, JP Coneshell `0x74` (`BOUNDARY`) X25519/AES-256-CTR/AES-128-GCM client, shared `Caller` interface, `CalHName`, and CDN downloader | `api.games.umamusume.com`, `api.games.umamusume.jp`, Akamai CDN | `savedata`, `server` |
 | [bsv](./bsv/README.md) | Streaming reader and reflection struct decoder for Cygames Binary Separated Values (`0xBF 0x11`) manifests | *(pure Go / stdlib only)* | *(none)* |
 | [unityfs](./unityfs/README.md) | Pure-Go, game-agnostic UnityFS container, `SerializedFile`, and TypeTree object parser (`None`, `LZ4`, `LZ4HC`, `LZMA`) | *(pure Go / LZ4 + LZMA)* | *(none)* |
+| [fstree](./fstree/README.md) | Immutable, 4-slab arena-packed read-only directory tree for write-once initialization, fast sorted listings, and `io/fs.ReadDirFS`/`StatFS` support | *(pure Go / stdlib only)* | *(none)* |
 | [masterdb](./masterdb/README.md) | Resolves EN & JP `RES-VER` (including JP big-endian VLQ + 8B checksum hashed root manifests) and downloads/validates `master.mdb` | Uma Musume EN/JP APIs & Akamai CDN | `bsv`, `savedata`, `server`, `umaclient` |
-| [manifestdb](./manifestdb/README.md) | Unencrypted multi-platform (`Windows`, `Android`, `iOS`) SQLite asset manifest index and game download size calculator | SQLite `${DATA_PATH}/{en,jp}/manifest.db` | `masterdb` |
+| [manifestdb](./manifestdb/README.md) | Unencrypted multi-platform (`Windows`, `Android`, `iOS`) SQLite asset manifest index, read-only directory tree loader, and game download size calculator | SQLite `${DATA_PATH}/{en,jp}/manifest.db` | `fstree`, `masterdb` |
 | [umabundle](./umabundle/README.md) | Uma Musume `EncryptionKey` AssetBundle XOR decryptor and automatic pre-decrypted bundle cache loader | `${DATA_PATH}/{en,jp}/dat`, `manifest.db` | `server`, `umaclient`, `unityfs` |
 | [appver](./appver/README.md) | Checks published EN and JP client versions across Windows (Steam), Android (Google Play), and iOS (App Store) | SteamCMD JSON API, Google Play HTML, Apple iTunes Lookup API | `server` |
 | [mdbdiff](./mdbdiff/README.md) | Read-only SQLite differ for `master.mdb` snapshots plus enriched event diffs and Champions Meeting round queries | Read-only `master.mdb` SQLite files | *(none)* |

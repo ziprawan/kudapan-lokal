@@ -23,7 +23,9 @@
 | [store.go](./store.go) | Schema v2 DDL, `Store` lifecycle & queries (`Open`, `ResourceVersion`, `ListCheckpoints`, `ListByManifestType`, `GetEntry`, `GetEntryByName`, `CountEntries`), and `NeedsSync` |
 | [sync.go](./sync.go) | `ManifestSource` interface, concurrent `Syncer`, incremental checkpoint diffing, v1→v2 migration, dependency precedence reconciliation, and batched writes |
 | [size.go](./size.go) | `AssetBundleGroup` bitflags, transitive dependency graph traversal, `RecomputeSizeBreakdown`, `EnsureSizeBreakdown`, `ReadDownloadSummary`, and size/count formatters |
+| [tree.go](./tree.go) | Read-only `*fstree.Dir` directory tree builders (`LoadTree`, `(*Store).BuildTree`, `BuildTreeFromEntries`) with optional `platform` and `manifest_type` filters |
 | [manifestdb_test.go](./manifestdb_test.go) | Unit tests for sync creation, incremental updates, v1→v2 migration, size calculations, and read-only queries |
+| [tree_test.go](./tree_test.go) | Unit tests for manifest tree loading, platform/manifest-type filtering, `GetEntryByName` round-trips, and `testing/fstest.TestFS` compliance |
 
 ---
 
@@ -46,6 +48,13 @@
 - Summary category keys: `CategoryFirstTimeDownload`, `CategoryFullDownload`, `CategoryFullDownloadRemaining`, `CategoryAllEntries`.
 - Models: `TypeSize`, `DownloadSummary`, `SizeBreakdown`.
 - Functions/Methods: `(*Store).RecomputeSizeBreakdown`, `(*Store).ListTypeSizes`, `(*Store).ListDownloadSummary`, `ReadDownloadSummary(dbPath)` (read-only, with legacy v1 fallback as `Windows`), `EnsureSizeBreakdown(ctx, dbPath)`, `FindSummary`, `FindSummaryForPlatform`, `FormatBinarySize`, `FormatCount`.
+
+### Manifest Directory Tree (`tree.go`)
+- `TreeOption`: `WithTreePlatform(platform)` (filters to entries present on `Windows`, `Android`, or `iOS`), `WithTreeManifestTypes(types...)` (filters to specific `manifest_type` categories).
+- `LoadTree(ctx, dbPath, opts...) (*fstree.Dir, error)` — Opens `dbPath` strictly read-only (`mode=ro`, returning an error without creating a file if missing) and streams manifest `name` keys using covering-index queries directly into an immutable `*fstree.Dir`.
+- `(*Store).BuildTree(ctx, opts...) (*fstree.Dir, error)` — Builds an immutable `*fstree.Dir` from an already-open `*Store`.
+- `BuildTreeFromEntries(entries, opts...) (*fstree.Dir, error)` — Builds an immutable `*fstree.Dir` from an in-memory `[]Entry` slice with the same filter options.
+- Tree nodes store basenames only; reconstruct a manifest key with `dir.FilePath(name)` and resolve full entry metadata via `(*Store).GetEntryByName`.
 
 ---
 
@@ -79,7 +88,7 @@ For each platform independently:
 
 ## Dependencies & Consumers
 
-- **Internal dependencies**: [internal/masterdb](../masterdb/README.md)
+- **Internal dependencies**: [internal/fstree](../fstree/README.md), [internal/masterdb](../masterdb/README.md)
 - **External dependencies**: `modernc.org/sqlite`
 - **Consumed by**:
   - [internal/watcher](../watcher/README.md) — Triggers `NeedsSync`/`Sync` and `EnsureSizeBreakdown` during hourly checks.
